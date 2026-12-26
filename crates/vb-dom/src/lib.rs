@@ -5,7 +5,7 @@
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{parse_document, parse_fragment, Attribute, LocalName, QualName};
-use markup5ever::ns;
+use markup5ever::{namespace_url, ns};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
