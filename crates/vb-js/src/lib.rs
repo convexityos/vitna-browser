@@ -117,21 +117,29 @@ impl JsRuntime {
 
     /// Fires DOMContentLoaded / load listeners and drains bounded setTimeout + Promise microtask waves.
     pub fn drain_event_loop(&mut self, max_wait_ms: u64) -> Result<(), String> {
-        let _ = self.eval_script("globalThis.__vb_fireReady && globalThis.__vb_fireReady();");
-        let horizon = max_wait_ms.min(self.limits.max_virtual_time_ms);
-        for _ in 0..4 {
-            let script = format!(
-                "globalThis.__vb_drainTimers ? globalThis.__vb_drainTimers({}, {}) : 0;",
-                horizon, self.limits.max_timer_ticks
-            );
-            let ran = self
-                .eval_script(&script)
-                .ok()
-                .and_then(|v| v.as_number())
-                .unwrap_or(0.0);
-            self.ctx.run_jobs();
-            if ran <= 0.0 {
-                break;
+        let global = self.ctx.global_object();
+        if let Ok(fire_val) = global.get(JsString::from("__vb_fireReady"), &mut self.ctx) {
+            if let Some(fire_fn) = fire_val.as_callable() {
+                let _ = fire_fn.call(&JsValue::undefined(), &[], &mut self.ctx);
+                self.ctx.run_jobs();
+            }
+        }
+        let horizon = max_wait_ms.min(self.limits.max_virtual_time_ms) as f64;
+        let max_ticks = self.limits.max_timer_ticks as f64;
+        if let Ok(drain_val) = global.get(JsString::from("__vb_drainTimers"), &mut self.ctx) {
+            if let Some(drain_fn) = drain_val.as_callable() {
+                let args = [JsValue::from(horizon), JsValue::from(max_ticks)];
+                for _ in 0..4 {
+                    let ran = drain_fn
+                        .call(&JsValue::undefined(), &args, &mut self.ctx)
+                        .ok()
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    self.ctx.run_jobs();
+                    if ran <= 0.0 {
+                        break;
+                    }
+                }
             }
         }
         Ok(())

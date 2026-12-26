@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
-use vb_engine::{render_url, CaptureRequest, RenderRequest};
+use vb_engine::{render_url_with_options, CaptureRequest, RenderRequest};
 use vb_net::NetPolicy;
 
 const MAX_BODY_BYTES: usize = 131_072;
@@ -59,6 +59,7 @@ pub async fn run_server(
 
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let _ = stream.set_nodelay(true);
         let st = state.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
@@ -144,7 +145,7 @@ async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Respons
             json!({
                 "ok": true,
                 "engine": "vitna-browser",
-                "version": "0.1.0",
+                "version": env!("CARGO_PKG_VERSION"),
                 "inHouse": true,
                 "capacity": state.max_concurrent,
                 "available": state.semaphore.available_permits()
@@ -232,7 +233,8 @@ async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Respons
         return json_resp(StatusCode::TOO_MANY_REQUESTS, json!({ "error": { "code": "browser_worker_busy" } }));
     };
 
-    match render_url(&render_req, state.policy.clone()).await {
+    let need_markdown = path == "/v1/markdown";
+    match render_url_with_options(&render_req, state.policy.clone(), need_markdown).await {
         Ok(receipt) => match path.as_str() {
             "/v1/render" => json_resp(StatusCode::OK, json!({ "snapshot": receipt.snapshot })),
             "/v1/html" => json_resp(

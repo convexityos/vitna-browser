@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -291,19 +291,30 @@ pub struct GuardedNetClient {
     connection_failures: AtomicUsize,
 }
 
-impl GuardedNetClient {
-    pub fn new(policy: NetPolicy) -> Result<Self, NetError> {
+static SHARED_TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+
+fn shared_tls_config() -> Result<Arc<ClientConfig>, NetError> {
+    let cached = SHARED_TLS_CONFIG.get_or_init(|| {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = Arc::new(rustls_rustcrypto::provider());
-        let tls_config = ClientConfig::builder_with_provider(provider)
+        ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| NetError::Unreachable(format!("tls config failed: {e}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+            .map_err(|e| format!("tls config failed: {e}"))
+            .map(|b| Arc::new(b.with_root_certificates(root_store).with_no_client_auth()))
+    });
+    cached
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|e| NetError::Unreachable(e.clone()))
+}
+
+impl GuardedNetClient {
+    pub fn new(policy: NetPolicy) -> Result<Self, NetError> {
+        let tls_config = shared_tls_config()?;
         Ok(Self {
             policy,
-            tls_config: Arc::new(tls_config),
+            tls_config,
             requests: AtomicUsize::new(0),
             blocked_requests: AtomicUsize::new(0),
             transferred_bytes: AtomicU64::new(0),
@@ -385,6 +396,7 @@ impl GuardedNetClient {
                     self.connection_failures.fetch_add(1, Ordering::Relaxed);
                     NetError::ProxyUnavailable(format!("proxy connect failed: {e}"))
                 })?;
+            let _ = stream.set_nodelay(true);
 
             let authority = match pinned.ip() {
                 IpAddr::V6(v6) => format!("[{v6}]:{}", pinned.port()),
@@ -430,10 +442,12 @@ impl GuardedNetClient {
             }
             Ok(reader.into_inner())
         } else {
-            TcpStream::connect(pinned).await.map_err(|e| {
+            let stream = TcpStream::connect(pinned).await.map_err(|e| {
                 self.connection_failures.fetch_add(1, Ordering::Relaxed);
                 NetError::Unreachable(format!("TCP connect failed: {e}"))
-            })
+            })?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
         }
     }
 

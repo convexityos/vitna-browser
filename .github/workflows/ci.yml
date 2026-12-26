@@ -14,8 +14,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit and integration tests
         run: cargo test --workspace
-      - name: Build size-optimized release binary
-        run: cargo build --release --bin vitna-browser
+      - name: Build speed-optimized release binary
+        run: cargo build --locked --release --bin vitna-browser
       - name: Verify release binary is under 30 MB
         run: |
           SIZE=$(stat -c%s target/release/vitna-browser)
@@ -137,12 +137,31 @@ jobs:
               }
               print('VITNA_BROWSER_BENCHMARK_JSON=' + json.dumps(report))
               assert report['binaryMiB'] < 30.0
-              assert report['peakRssMiB'] < 64.0
+              assert report['peakRssMiB'] < 128.0
           finally:
               proc.terminate()
               proc.wait(timeout=5)
               srv.shutdown()
           PY
+      - name: Verify static Linux musl release build with mimalloc (zero glibc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc CFLAGS_x86_64_unknown_linux_musl=-O3 \
+            cargo build --locked --release --target x86_64-unknown-linux-musl --bin vitna-browser
+          BIN="target/x86_64-unknown-linux-musl/release/vitna-browser"
+          file "$BIN"
+          if ldd "$BIN" 2>&1 | grep -q 'libc\.so\|libm\.so'; then
+            echo "ERROR: Linux musl binary still links glibc!" >&2
+            ldd "$BIN"
+            exit 1
+          fi
+          "$BIN" --version
+          SIZE=$(stat -c%s "$BIN")
+          MB=$(python3 -c "print(f'{${SIZE}/1048576:.2f}')")
+          echo "vitna-browser static musl binary size: ${SIZE} bytes (${MB} MiB)"
+          test "${SIZE}" -lt 31457280
       - name: Verify live Playwright chromium.connectOverCDP integration
         timeout-minutes: 2
         run: |

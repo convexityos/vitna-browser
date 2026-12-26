@@ -1,5 +1,8 @@
 use vitna_browser::{cdp, http_server, mcp, sandbox};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;

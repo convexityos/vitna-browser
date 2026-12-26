@@ -32,3 +32,4 @@ sha2.workspace = true
 hex.workspace = true
 url.workspace = true
 clap.workspace = true
+mimalloc.workspace = true

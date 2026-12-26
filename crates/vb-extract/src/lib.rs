@@ -30,6 +30,19 @@ pub struct ChallengeReport {
     pub vendor: Option<String>,
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 /// Detects Cloudflare, AWS WAF, Akamai, PerimeterX, DataDome, and Vercel bot challenges.
 pub fn detect_challenge(
     status: u16,
@@ -39,7 +52,7 @@ pub fn detect_challenge(
     text: &str,
 ) -> Option<&'static str> {
     if let Some(cf) = headers.get("cf-mitigated") {
-        if cf.to_ascii_lowercase().contains("challenge") {
+        if contains_ascii_ci(cf, "challenge") {
             return Some("cloudflare");
         }
     }
@@ -49,24 +62,21 @@ pub fn detect_challenge(
     if headers.contains_key("x-datadome") {
         return Some("datadome");
     }
-    let tl = title.to_ascii_lowercase();
-    let hl = html.to_ascii_lowercase();
-    let tx = text.to_ascii_lowercase();
-    if tl.contains("just a moment")
-        || hl.contains("cdn-cgi/challenge-platform")
-        || hl.contains("cf-turnstile")
-        || (tx.contains("checking your browser") && tx.len() < 800)
-        || (tx.contains("performing security verification") && tx.len() < 800)
+    if contains_ascii_ci(title, "just a moment")
+        || contains_ascii_ci(html, "cdn-cgi/challenge-platform")
+        || contains_ascii_ci(html, "cf-turnstile")
+        || (text.len() < 800 && contains_ascii_ci(text, "checking your browser"))
+        || (text.len() < 800 && contains_ascii_ci(text, "performing security verification"))
     {
         return Some("cloudflare");
     }
-    if hl.contains("_pxappid") || hl.contains("perimeterx") {
+    if contains_ascii_ci(html, "_pxappid") || contains_ascii_ci(html, "perimeterx") {
         return Some("perimeterx");
     }
-    if hl.contains("captcha-delivery.com") {
+    if contains_ascii_ci(html, "captcha-delivery.com") {
         return Some("datadome");
     }
-    if status == 403 && (hl.contains("awswafintegration") || tl.contains("human verification")) {
+    if status == 403 && (contains_ascii_ci(html, "awswafintegration") || contains_ascii_ci(title, "human verification")) {
         return Some("aws_waf");
     }
     None

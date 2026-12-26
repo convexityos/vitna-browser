@@ -167,7 +167,15 @@ pub struct ExtendedReceipt {
     pub duration_ms: u64,
 }
 
-pub async fn render_url(req: &RenderRequest, mut policy: NetPolicy) -> Result<ExtendedReceipt, EngineError> {
+pub async fn render_url(req: &RenderRequest, policy: NetPolicy) -> Result<ExtendedReceipt, EngineError> {
+    render_url_with_options(req, policy, true).await
+}
+
+pub async fn render_url_with_options(
+    req: &RenderRequest,
+    mut policy: NetPolicy,
+    include_markdown: bool,
+) -> Result<ExtendedReceipt, EngineError> {
     let started = Instant::now();
     if let Some(t) = req.timeout_ms {
         policy.timeout_ms = t.clamp(100, 60_000);
@@ -186,7 +194,7 @@ pub async fn render_url(req: &RenderRequest, mut policy: NetPolicy) -> Result<Ex
 
     let net = Arc::new(GuardedNetClient::new(policy)?);
     let resp = net.get(&req.url, None).await?;
-    render_from_http_response(req, resp, net, vw, vh, started).await
+    render_from_http_response(req, resp, net, vw, vh, started, include_markdown).await
 }
 
 async fn render_from_http_response(
@@ -196,6 +204,7 @@ async fn render_from_http_response(
     vw: u32,
     vh: u32,
     started: Instant,
+    include_markdown: bool,
 ) -> Result<ExtendedReceipt, EngineError> {
     let status = resp.status;
     let ctype_lower = resp.content_type.to_ascii_lowercase();
@@ -252,27 +261,37 @@ async fn render_from_http_response(
 
     let raw_html = String::from_utf8_lossy(&resp.body).into_owned();
     let mut final_url = resp.final_url.to_string();
-    let mut doc = Document::parse_html(&raw_html, &final_url);
+    let headers_for_parse = resp.headers.clone();
+    let final_url_for_parse = final_url.clone();
+    let collect_scripts_flag = req.render;
+    let (mut doc, scripts) = tokio::task::spawn_blocking(move || -> Result<(Document, Vec<vb_dom::ScriptSpec>), EngineError> {
+        let doc = Document::parse_html(&raw_html, &final_url_for_parse);
+        let initial_title = doc.title();
+        let initial_text = extract_readable_text(&doc);
+        if let Some(vendor) = detect_challenge(status, &headers_for_parse, &initial_title, &raw_html, &initial_text) {
+            return Err(EngineError::Challenge {
+                status_code: status,
+                vendor: vendor.to_string(),
+            });
+        }
+        if status == 403 || status == 429 {
+            return Err(EngineError::Blocked { status_code: status });
+        }
+        if !(200..300).contains(&status) {
+            return Err(EngineError::HttpError { status_code: status });
+        }
+        let scripts = if collect_scripts_flag {
+            doc.collect_scripts()
+        } else {
+            Vec::new()
+        };
+        Ok((doc, scripts))
+    })
+    .await
+    .map_err(|_| EngineError::Incomplete { status_code: status })??;
 
-    // Check challenge before investing in JS execution
-    let initial_title = doc.title();
-    let initial_text = extract_readable_text(&doc);
-    if let Some(vendor) = detect_challenge(status, &resp.headers, &initial_title, &raw_html, &initial_text) {
-        return Err(EngineError::Challenge {
-            status_code: status,
-            vendor: vendor.to_string(),
-        });
-    }
-    if status == 403 || status == 429 {
-        return Err(EngineError::Blocked { status_code: status });
-    }
-    if !(200..300).contains(&status) {
-        return Err(EngineError::HttpError { status_code: status });
-    }
-
-    // Execute JavaScript if render: true
+    // Execute JavaScript if render: true and page has scripts or actions
     if req.render {
-        let scripts = doc.collect_scripts();
         let mut fetched_scripts: Vec<String> = Vec::new();
         let base_url = Url::parse(&final_url).ok();
         for s in scripts {
@@ -294,93 +313,77 @@ async fn render_from_http_response(
             }
         }
 
-        let handle = tokio::runtime::Handle::current();
-        let net_for_js = net.clone();
-        let fetcher: FetchHandler = Arc::new(move |target_url: &str| {
-            let client = net_for_js.clone();
-            let u = target_url.to_string();
-            let result = tokio::task::block_in_place(|| {
-                handle.block_on(async move { client.get(&u, Some(3_000)).await })
-            });
-            match result {
-                Ok(r) => Ok((r.status, r.content_type, String::from_utf8_lossy(&r.body).into_owned())),
-                Err(e) => Err(e.code().to_string()),
-            }
-        });
-
         let js_actions = req.actions.clone().unwrap_or_default();
-        let limits = JsLimits::default();
-        let js_result = tokio::task::block_in_place(move || -> Result<(Document, Option<String>), EngineError> {
-            let mut rt = JsRuntime::new(doc, vw, vh, Some(fetcher), limits)
-                .map_err(|e| EngineError::InvalidOptions(e))?;
-            for code in &fetched_scripts {
-                let _ = rt.eval_script(code);
-            }
-            let _ = rt.drain_event_loop(2_000);
-            for action in &js_actions {
-                match action.kind.as_str() {
-                    "scroll" => {
-                        let x = action.x.unwrap_or(0);
-                        let y = action.y.unwrap_or(0);
-                        let _ = rt.eval_script(&format!("window.scrollBy({x}, {y});"));
-                        let _ = rt.drain_event_loop(500);
-                    }
-                    "wait" => {
-                        if let Some(ms) = action.milliseconds {
-                            let _ = rt.drain_event_loop(ms.min(2_000));
+        if !fetched_scripts.is_empty() || !js_actions.is_empty() {
+            let handle = tokio::runtime::Handle::current();
+            let net_for_js = net.clone();
+            let fetcher: FetchHandler = Arc::new(move |target_url: &str| {
+                let client = net_for_js.clone();
+                let u = target_url.to_string();
+                let result = handle.block_on(async move { client.get(&u, Some(3_000)).await });
+                match result {
+                    Ok(r) => Ok((r.status, r.content_type, String::from_utf8_lossy(&r.body).into_owned())),
+                    Err(e) => Err(e.code().to_string()),
+                }
+            });
+
+            let limits = JsLimits::default();
+            let js_result = tokio::task::spawn_blocking(move || -> Result<(Document, Option<String>), EngineError> {
+                let mut rt = JsRuntime::new(doc, vw, vh, Some(fetcher), limits)
+                    .map_err(|e| EngineError::InvalidOptions(e))?;
+                for code in &fetched_scripts {
+                    let _ = rt.eval_script(code);
+                }
+                let _ = rt.drain_event_loop(2_000);
+                for action in &js_actions {
+                    match action.kind.as_str() {
+                        "scroll" => {
+                            let x = action.x.unwrap_or(0);
+                            let y = action.y.unwrap_or(0);
+                            let _ = rt.eval_script(&format!("window.scrollBy({x}, {y});"));
+                            let _ = rt.drain_event_loop(500);
                         }
+                        "wait" => {
+                            if let Some(ms) = action.milliseconds {
+                                let _ = rt.drain_event_loop(ms.min(2_000));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                let st = rt.into_state();
+                Ok((st.doc, st.pending_navigation))
+            })
+            .await
+            .map_err(|_| EngineError::Incomplete { status_code: status })??;
+
+            doc = js_result.0;
+            if let Some(nav_url) = js_result.1 {
+                if nav_url != final_url {
+                    let next_resp = net.get(&nav_url, None).await?;
+                    return Box::pin(render_from_http_response(
+                        req,
+                        next_resp,
+                        net,
+                        vw,
+                        vh,
+                        started,
+                        include_markdown,
+                    ))
+                    .await;
                 }
             }
-            let st = rt.into_state();
-            Ok((st.doc, st.pending_navigation))
-        })?;
-
-        doc = js_result.0;
-        if let Some(nav_url) = js_result.1 {
-            if nav_url != final_url {
-                let next_resp = net.get(&nav_url, None).await?;
-                return Box::pin(render_from_http_response(req, next_resp, net, vw, vh, started)).await;
-            }
-        }
-        final_url = doc.url.clone();
-    }
-
-    // Validate waitFor selector if supplied
-    if let Some(sel) = &req.wait_for {
-        let matched = query_selector(&doc, doc.root, sel)
-            .map_err(EngineError::InvalidSelector)?;
-        if matched.is_none() {
-            return Err(EngineError::SelectorTimeout);
+            final_url = doc.url.clone();
         }
     }
 
-    let html = doc.serialize_document();
-    let title = doc.title();
-    let text = extract_readable_text(&doc);
-    let links = doc.extract_links(&final_url);
-
-    // Re-check post-JS challenge or empty loading shell
-    if let Some(vendor) = detect_challenge(status, &resp.headers, &title, &html, &text) {
-        return Err(EngineError::Challenge {
-            status_code: status,
-            vendor: vendor.to_string(),
-        });
-    }
-    if req.wait_for.is_none() && is_loading_placeholder(&text) {
-        return Err(EngineError::Incomplete { status_code: status });
-    }
-
-    // Lazy CSS + Layout + Paint ONLY when screenshot/PDF requested
-    let mut artifact: Option<ArtifactOutput> = None;
-    let mut artifact_sha256: Option<String> = None;
-    if let Some(cap) = &req.capture {
-        let mut sheets = Vec::new();
+    // Pre-fetch external stylesheets asynchronously if capture requested
+    let mut raw_sheets: Vec<String> = Vec::new();
+    if req.capture.is_some() {
         let base_url = Url::parse(&final_url).ok();
         for spec in doc.collect_stylesheets() {
             match spec {
-                StylesheetSpec::Inline(css) => sheets.push(Stylesheet::parse(&css)),
+                StylesheetSpec::Inline(css) => raw_sheets.push(css),
                 StylesheetSpec::External(href) => {
                     let resolved = base_url
                         .as_ref()
@@ -389,71 +392,120 @@ async fn render_from_http_response(
                         .unwrap_or(href);
                     if let Ok(cr) = net.get(&resolved, Some(2_000)).await {
                         if (200..300).contains(&cr.status) {
-                            sheets.push(Stylesheet::parse(&String::from_utf8_lossy(&cr.body)));
+                            raw_sheets.push(String::from_utf8_lossy(&cr.body).into_owned());
                         }
                     }
                 }
             }
         }
-        let styles = compute_styles(&doc, &sheets);
-        let layout = compute_layout(&doc, &styles, vw, vh);
-        let (bytes, ctype) = if cap.kind == "pdf" {
-            (render_pdf(&doc, &styles, &layout, vw, vh), "application/pdf".to_string())
-        } else {
-            let fmt = match cap.format.as_deref() {
-                Some("jpeg") => (ImageFormat::Jpeg, "image/jpeg"),
-                _ => (ImageFormat::Png, "image/png"),
-            };
-            let full = cap.full_page.unwrap_or(false);
-            let data = render_image(&doc, &styles, &layout, vw, vh, full, fmt.0)
-                .map_err(|_| EngineError::ArtifactTooLarge)?;
-            (data, fmt.1.to_string())
-        };
-        if bytes.len() > 10 * 1024 * 1024 {
-            return Err(EngineError::ArtifactTooLarge);
-        }
-        artifact_sha256 = Some(sha256_hex(&bytes));
-        artifact = Some(ArtifactOutput {
-            content_type: ctype,
-            base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-            bytes: bytes.len(),
-        });
     }
 
-    let extracted = match &req.selectors {
-        Some(map) => Some(extract_selectors(&doc, map).map_err(EngineError::InvalidSelector)?),
-        None => None,
-    };
+    let wait_for = req.wait_for.clone();
+    let capture = req.capture.clone();
+    let selectors = req.selectors.clone();
+    let render_flag = req.render;
+    let resp_url = resp.url.to_string();
+    let resp_content_type = resp.content_type;
+    let resp_headers = resp.headers;
+    let net_receipt = net.receipt();
 
-    let markdown = extract_markdown(&doc, &final_url);
-    let dom_sha256 = sha256_hex(html.as_bytes());
+    tokio::task::spawn_blocking(move || -> Result<ExtendedReceipt, EngineError> {
+        // Validate waitFor selector if supplied
+        if let Some(sel) = &wait_for {
+            let matched = query_selector(&doc, doc.root, sel)
+                .map_err(EngineError::InvalidSelector)?;
+            if matched.is_none() {
+                return Err(EngineError::SelectorTimeout);
+            }
+        }
 
-    let snapshot = RenderSnapshot {
-        url: resp.url.to_string(),
-        final_url,
-        status_code: status,
-        content_type: resp.content_type,
-        title,
-        html,
-        text,
-        links,
-        rendered: req.render,
-        data: None,
-        artifact,
-        network: net.receipt(),
-        challenge: ChallengeReport::default(),
-        route: "direct".into(),
-        browser: "vitna-browser".into(),
-    };
+        let html = doc.serialize_document();
+        let title = doc.title();
+        let text = extract_readable_text(&doc);
+        let links = doc.extract_links(&final_url);
 
-    Ok(ExtendedReceipt {
-        snapshot,
-        markdown,
-        extracted,
-        dom_sha256,
-        artifact_sha256,
-        duration_ms: started.elapsed().as_millis() as u64,
+        // Re-check post-JS challenge or empty loading shell
+        if let Some(vendor) = detect_challenge(status, &resp_headers, &title, &html, &text) {
+            return Err(EngineError::Challenge {
+                status_code: status,
+                vendor: vendor.to_string(),
+            });
+        }
+        if wait_for.is_none() && is_loading_placeholder(&text) {
+            return Err(EngineError::Incomplete { status_code: status });
+        }
+
+        // Lazy CSS + Layout + Paint ONLY when screenshot/PDF requested
+        let mut artifact: Option<ArtifactOutput> = None;
+        let mut artifact_sha256: Option<String> = None;
+        if let Some(cap) = &capture {
+            let sheets: Vec<Stylesheet> = raw_sheets.iter().map(|css| Stylesheet::parse(css)).collect();
+            let styles = compute_styles(&doc, &sheets);
+            let layout = compute_layout(&doc, &styles, vw, vh);
+            let (bytes, ctype) = if cap.kind == "pdf" {
+                (render_pdf(&doc, &styles, &layout, vw, vh), "application/pdf".to_string())
+            } else {
+                let fmt = match cap.format.as_deref() {
+                    Some("jpeg") => (ImageFormat::Jpeg, "image/jpeg"),
+                    _ => (ImageFormat::Png, "image/png"),
+                };
+                let full = cap.full_page.unwrap_or(false);
+                let data = render_image(&doc, &styles, &layout, vw, vh, full, fmt.0)
+                    .map_err(|_| EngineError::ArtifactTooLarge)?;
+                (data, fmt.1.to_string())
+            };
+            if bytes.len() > 10 * 1024 * 1024 {
+                return Err(EngineError::ArtifactTooLarge);
+            }
+            artifact_sha256 = Some(sha256_hex(&bytes));
+            artifact = Some(ArtifactOutput {
+                content_type: ctype,
+                base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                bytes: bytes.len(),
+            });
+        }
+
+        let extracted = match &selectors {
+            Some(map) => Some(extract_selectors(&doc, map).map_err(EngineError::InvalidSelector)?),
+            None => None,
+        };
+
+        let markdown = if include_markdown {
+            extract_markdown(&doc, &final_url)
+        } else {
+            String::new()
+        };
+        let dom_sha256 = sha256_hex(html.as_bytes());
+
+        let snapshot = RenderSnapshot {
+            url: resp_url,
+            final_url,
+            status_code: status,
+            content_type: resp_content_type,
+            title,
+            html,
+            text,
+            links,
+            rendered: render_flag,
+            data: None,
+            artifact,
+            network: net_receipt,
+            challenge: ChallengeReport::default(),
+            route: "direct".into(),
+            browser: "vitna-browser".into(),
+        };
+
+        Ok(ExtendedReceipt {
+            snapshot,
+            markdown,
+            extracted,
+            dom_sha256,
+            artifact_sha256,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     })
+    .await
+    .map_err(|_| EngineError::Incomplete { status_code: status })?
 }
 
 fn is_loading_placeholder(text: &str) -> bool {
