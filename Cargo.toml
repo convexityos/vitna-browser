@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vb-net",
+    "crates/vb-dom",
+    "crates/vb-css",
+    "crates/vb-js",
+    "crates/vb-layout",
+    "crates/vb-paint",
+    "crates/vb-extract",
+    "crates/vb-engine",
+    "apps/vitna-browser",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "http2", "server-auto"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.0.2-alpha"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+webpki-roots = "0.26"
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+url = "2"
+flate2 = "1"
+brotli = "7"
+html5ever = "0.29"
+markup5ever = "0.14"
+boa_engine = "0.20"
+taffy = "0.7"
+tiny-skia = "0.11"
+png = "0.17"
+jpeg-encoder = "0.6"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

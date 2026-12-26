@@ -1,0 +1,436 @@
+//! Chrome DevTools Protocol (CDP) session dispatcher supporting both:
+//! - WebSocket transport (`vitna-browser serve --cdp`, Playwright `connectOverCDP`, `vitna-code` `cdp.rs`)
+//! - NUL-delimited pipe transport (`--remote-debugging-pipe` over fds 3 & 4 for `vitna-web` `/v1/browser`)
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use vb_engine::PageSession;
+use vb_net::NetPolicy;
+use vb_paint::ImageFormat;
+
+pub struct CdpDispatcher {
+    policy: NetPolicy,
+    targets: HashMap<String, PageSession>,
+    sessions: HashMap<String, String>, // sessionId -> targetId
+    active_target: String,
+    next_id: u64,
+    page_events_enabled: bool,
+    network_events_enabled: bool,
+}
+
+impl CdpDispatcher {
+    pub fn new(policy: NetPolicy) -> Result<Self, String> {
+        let mut targets = HashMap::new();
+        let default_target = "vitna-page-1".to_string();
+        targets.insert(default_target.clone(), PageSession::new(policy.clone())?);
+        Ok(Self {
+            policy,
+            targets,
+            sessions: HashMap::new(),
+            active_target: default_target,
+            next_id: 2,
+            page_events_enabled: false,
+            network_events_enabled: false,
+        })
+    }
+
+    fn resolve_target(&self, session_id: Option<&str>) -> String {
+        if let Some(sid) = session_id {
+            if let Some(tid) = self.sessions.get(sid) {
+                return tid.clone();
+            }
+        }
+        self.active_target.clone()
+    }
+
+    /// Handles one parsed CDP JSON-RPC command and returns a list of outgoing
+    /// CDP JSON frames (events + final command response) in protocol order.
+    pub async fn handle_command(&mut self, msg: Value) -> Vec<Value> {
+        let id = msg.get("id").and_then(|v| v.as_u64());
+        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+        let session_id = msg.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+        let mut out: Vec<Value> = Vec::new();
+        let target_id = self.resolve_target(session_id.as_deref());
+
+        let result: Result<Value, (i64, String)> = match method {
+            "Browser.getVersion" => Ok(json!({
+                "protocolVersion": "1.3",
+                "product": "VitnaBrowser/0.1",
+                "revision": "vitna-0.1.0",
+                "userAgent": "VitnaBrowser/0.1 (+https://vitna.ai)",
+                "jsVersion": "boa-es2024"
+            })),
+            "Browser.close" => Ok(json!({})),
+            "Browser.setDownloadBehavior" | "Page.setDownloadBehavior" | "Browser.grantPermissions"
+            | "Browser.resetPermissions" | "Browser.setPermission" => Ok(json!({})),
+            "Target.getTargets" => {
+                let infos: Vec<Value> = self
+                    .targets
+                    .iter()
+                    .map(|(tid, page)| {
+                        json!({
+                            "targetId": tid,
+                            "type": "page",
+                            "title": page.title(),
+                            "url": page.url(),
+                            "attached": self.sessions.values().any(|v| v == tid),
+                            "canAccessOpener": false,
+                            "browserContextId": "default"
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "targetInfos": infos }))
+            }
+            "Target.getTargetInfo" => {
+                let tid = params
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&target_id)
+                    .to_string();
+                if let Some(page) = self.targets.get(&tid) {
+                    Ok(json!({
+                        "targetInfo": {
+                            "targetId": tid,
+                            "type": "page",
+                            "title": page.title(),
+                            "url": page.url(),
+                            "attached": true,
+                            "canAccessOpener": false,
+                            "browserContextId": "default"
+                        }
+                    }))
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Target.getBrowserContexts" => Ok(json!({ "browserContextIds": ["default"] })),
+            "Target.createBrowserContext" => {
+                let cid = format!("ctx-{}", self.next_id);
+                self.next_id += 1;
+                Ok(json!({ "browserContextId": cid }))
+            }
+            "Target.disposeBrowserContext" => Ok(json!({})),
+            "Target.setDiscoverTargets" => Ok(json!({})),
+            "Target.setAutoAttach" => {
+                let flatten = params.get("flatten").and_then(|v| v.as_bool()).unwrap_or(true);
+                if flatten {
+                    let tid = self.active_target.clone();
+                    let sid = format!("session-{}", self.next_id);
+                    self.next_id += 1;
+                    self.sessions.insert(sid.clone(), tid.clone());
+                    if let Some(page) = self.targets.get(&tid) {
+                        out.push(json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": sid,
+                                "targetInfo": {
+                                    "targetId": tid,
+                                    "type": "page",
+                                    "title": page.title(),
+                                    "url": page.url(),
+                                    "attached": true,
+                                    "canAccessOpener": false,
+                                    "browserContextId": "default"
+                                },
+                                "waitingForDebugger": false
+                            }
+                        }));
+                    }
+                }
+                Ok(json!({}))
+            }
+            "Target.createTarget" => {
+                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+                let tid = format!("vitna-page-{}", self.next_id);
+                self.next_id += 1;
+                match PageSession::new(self.policy.clone()) {
+                    Ok(mut page) => {
+                        if url != "about:blank" && !url.is_empty() {
+                            let _ = page.navigate(url).await;
+                        }
+                        self.targets.insert(tid.clone(), page);
+                        self.active_target = tid.clone();
+                        Ok(json!({ "targetId": tid }))
+                    }
+                    Err(e) => Err((-32000, e)),
+                }
+            }
+            "Target.attachToTarget" => {
+                let tid = params
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&self.active_target)
+                    .to_string();
+                if !self.targets.contains_key(&tid) {
+                    Err((-32000, "Target not found".into()))
+                } else {
+                    let sid = format!("session-{}", self.next_id);
+                    self.next_id += 1;
+                    self.sessions.insert(sid.clone(), tid.clone());
+                    Ok(json!({ "sessionId": sid }))
+                }
+            }
+            "Target.detachFromTarget" => {
+                if let Some(sid) = params.get("sessionId").and_then(|v| v.as_str()) {
+                    self.sessions.remove(sid);
+                }
+                Ok(json!({}))
+            }
+            "Target.closeTarget" => {
+                if let Some(tid) = params.get("targetId").and_then(|v| v.as_str()) {
+                    if self.targets.len() > 1 {
+                        self.targets.remove(tid);
+                    }
+                }
+                Ok(json!({ "success": true }))
+            }
+            "Target.activateTarget" => {
+                if let Some(tid) = params.get("targetId").and_then(|v| v.as_str()) {
+                    if self.targets.contains_key(tid) {
+                        self.active_target = tid.to_string();
+                    }
+                }
+                Ok(json!({}))
+            }
+            "Page.enable" => {
+                self.page_events_enabled = true;
+                Ok(json!({}))
+            }
+            "Network.enable" => {
+                self.network_events_enabled = true;
+                Ok(json!({}))
+            }
+            "Runtime.enable" | "DOM.enable" | "Security.enable" | "Log.enable" | "CSS.enable"
+            | "Page.setLifecycleEventsEnabled" | "Page.setBypassCSP" | "Page.addScriptToEvaluateOnNewDocument"
+            | "Network.setExtraHTTPHeaders" | "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride"
+            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Fetch.enable" | "Fetch.disable"
+            | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" => Ok(json!({})),
+            "Page.getFrameTree" => {
+                let page = self.targets.get(&target_id);
+                let url = page.map(|p| p.url()).unwrap_or("about:blank");
+                Ok(json!({
+                    "frameTree": {
+                        "frame": {
+                            "id": target_id,
+                            "loaderId": "loader-1",
+                            "url": url,
+                            "securityOrigin": url,
+                            "mimeType": "text/html"
+                        },
+                        "childFrames": []
+                    }
+                }))
+            }
+            "Page.navigate" => {
+                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+                if let Some(page) = self.targets.get_mut(&target_id) {
+                    match page.navigate(url).await {
+                        Ok((status, final_url)) => {
+                            let req_id = format!("req-{}", self.next_id);
+                            self.next_id += 1;
+                            // Emit Network.responseReceived so clients like vitna-code observe real HTTP status
+                            out.push(wrap_event(
+                                "Network.responseReceived",
+                                json!({
+                                    "requestId": req_id,
+                                    "loaderId": "loader-1",
+                                    "type": "Document",
+                                    "response": {
+                                        "url": final_url,
+                                        "status": status,
+                                        "statusText": if (200..300).contains(&status) { "OK" } else { "Error" },
+                                        "mimeType": "text/html",
+                                        "headers": { "content-type": "text/html; charset=utf-8" }
+                                    }
+                                }),
+                                session_id.as_deref(),
+                            ));
+                            if self.page_events_enabled {
+                                out.push(wrap_event(
+                                    "Page.frameNavigated",
+                                    json!({ "frame": { "id": target_id, "url": final_url, "mimeType": "text/html" } }),
+                                    session_id.as_deref(),
+                                ));
+                                out.push(wrap_event(
+                                    "Page.domContentEventFired",
+                                    json!({ "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                                out.push(wrap_event(
+                                    "Page.loadEventFired",
+                                    json!({ "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                            }
+                            Ok(json!({ "frameId": target_id, "loaderId": "loader-1" }))
+                        }
+                        Err(e) => Ok(json!({ "frameId": target_id, "errorText": e.code() })),
+                    }
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Runtime.evaluate" => {
+                let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(page) = self.targets.get_mut(&target_id) {
+                    match page.evaluate_json(expr).await {
+                        Ok(val) => {
+                            let js_type = match &val {
+                                Value::Null => "object",
+                                Value::Bool(_) => "boolean",
+                                Value::Number(_) => "number",
+                                Value::String(_) => "string",
+                                _ => "object",
+                            };
+                            Ok(json!({
+                                "result": {
+                                    "type": js_type,
+                                    "value": val
+                                }
+                            }))
+                        }
+                        Err(err) => Ok(json!({
+                            "result": { "type": "object", "subtype": "error", "description": err },
+                            "exceptionDetails": {
+                                "exceptionId": 1,
+                                "text": err,
+                                "lineNumber": 0,
+                                "columnNumber": 0
+                            }
+                        })),
+                    }
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Page.captureScreenshot" => {
+                let fmt = match params.get("format").and_then(|v| v.as_str()) {
+                    Some("jpeg") => ImageFormat::Jpeg,
+                    _ => ImageFormat::Png,
+                };
+                let full_page = params
+                    .get("captureBeyondViewport")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(page) = self.targets.get(&target_id) {
+                    match page.capture_screenshot(fmt, full_page).await {
+                        Ok(bytes) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            Ok(json!({ "data": b64 }))
+                        }
+                        Err(e) => Err((-32000, e)),
+                    }
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Page.printToPDF" => {
+                let w = params
+                    .get("paperWidth")
+                    .and_then(|v| v.as_f64())
+                    .map(|inches| (inches * 96.0) as u32)
+                    .unwrap_or(800);
+                let h = params
+                    .get("paperHeight")
+                    .and_then(|v| v.as_f64())
+                    .map(|inches| (inches * 96.0) as u32)
+                    .unwrap_or(1100);
+                if let Some(page) = self.targets.get(&target_id) {
+                    match page.capture_pdf(w.clamp(100, 4096), h.clamp(100, 4096)).await {
+                        Ok(bytes) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            Ok(json!({ "data": b64 }))
+                        }
+                        Err(e) => Err((-32000, e)),
+                    }
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Emulation.setDeviceMetricsOverride" => {
+                let w = params.get("width").and_then(|v| v.as_u64()).unwrap_or(1440) as u32;
+                let h = params.get("height").and_then(|v| v.as_u64()).unwrap_or(960) as u32;
+                if let Some(page) = self.targets.get_mut(&target_id) {
+                    page.set_viewport(w, h).await;
+                }
+                Ok(json!({}))
+            }
+            "DOM.getDocument" => Ok(json!({
+                "root": { "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document" }
+            })),
+            "DOM.getOuterHTML" => {
+                let html = match self.targets.get(&target_id) {
+                    Some(p) => p.meta().await.map(|m| m.html).unwrap_or_default(),
+                    None => String::new(),
+                };
+                Ok(json!({ "outerHTML": html }))
+            }
+            "Network.getCookies" => Ok(json!({ "cookies": [] })),
+            "Network.clearBrowserCookies" | "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
+                Ok(json!({}))
+            }
+            _ => Err((-32601, format!("Method '{method}' not implemented"))),
+        };
+
+        if let Some(cmd_id) = id {
+            let mut resp = match result {
+                Ok(res) => json!({ "id": cmd_id, "result": res }),
+                Err((code, message)) => json!({ "id": cmd_id, "error": { "code": code, "message": message } }),
+            };
+            if let Some(sid) = session_id {
+                resp["sessionId"] = Value::String(sid);
+            }
+            out.push(resp);
+        }
+
+        out
+    }
+}
+
+fn wrap_event(method: &str, params: Value, session_id: Option<&str>) -> Value {
+    let mut ev = json!({ "method": method, "params": params });
+    if let Some(sid) = session_id {
+        ev["sessionId"] = Value::String(sid.to_string());
+    }
+    ev
+}
+
+/// Runs NUL-delimited CDP over stdin/stdout (or pipe descriptors on Unix/Windows)
+/// for `--remote-debugging-pipe` integration with `vitna-web` `/v1/browser`.
+pub async fn run_cdp_pipe(policy: NetPolicy) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut dispatcher = CdpDispatcher::new(policy)?;
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        let n = stdin.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some(pos) = buf.iter().position(|&b| b == 0) {
+            let frame: Vec<u8> = buf.drain(..=pos).collect();
+            let slice = &frame[..frame.len() - 1];
+            if slice.is_empty() {
+                continue;
+            }
+            if let Ok(msg) = serde_json::from_slice::<Value>(slice) {
+                let responses = dispatcher.handle_command(msg).await;
+                for resp in responses {
+                    let text = serde_json::to_string(&resp).unwrap_or_default();
+                    stdout.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+                    stdout.write_all(&[0u8]).await.map_err(|e| e.to_string())?;
+                }
+                stdout.flush().await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}

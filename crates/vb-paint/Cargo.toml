@@ -1,0 +1,13 @@
+[package]
+name = "vb-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vb-dom = { path = "../vb-dom" }
+vb-css = { path = "../vb-css" }
+vb-layout = { path = "../vb-layout" }
+tiny-skia.workspace = true
+png.workspace = true
+jpeg-encoder.workspace = true

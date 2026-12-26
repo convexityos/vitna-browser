@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-release-and-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+      - name: Build size-optimized release binary
+        run: cargo build --release --bin vitna-browser
+      - name: Verify release binary is under 30 MB
+        run: |
+          SIZE=$(stat -c%s target/release/vitna-browser)
+          MB=$(python3 -c "print(f'{${SIZE}/1048576:.2f}')")
+          echo "vitna-browser release binary size: ${SIZE} bytes (${MB} MiB)"
+          test "${SIZE}" -lt 31457280
+      - name: Verify CLI version and help
+        run: |
+          ./target/release/vitna-browser --version
+          ./target/release/vitna-browser --help
+      - name: Run live Linux fixture latency and peak RSS benchmark
+        run: |
+          python3 - <<'PY'
+          import http.server, json, os, statistics, subprocess, threading, time, urllib.request
+
+          SPA_HTML = """<!doctype html><html><head><title>Before</title></head><body>
+          <main id="app">Loading</main>
+          <script>
+          setTimeout(() => {
+            fetch('/api/item').then(r => r.json()).then(d => {
+              document.title = d.name;
+              document.querySelector('#app').innerHTML =
+                '<h1 id="name">' + d.name + '</h1><p id="price">' + d.price + '</p><p>Compact pure-Rust benchmark fixture content.</p><a href="/buy">Order</a>';
+            });
+          }, 5);
+          </script></body></html>""".encode()
+          ITEM_JSON = b'{"name":"Lumen Field Kit","price":"$49"}'
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_GET(self):
+                  if self.path == '/api/item':
+                      self.send_response(200)
+                      self.send_header('Content-Type', 'application/json')
+                      self.send_header('Content-Length', str(len(ITEM_JSON)))
+                      self.end_headers()
+                      self.wfile.write(ITEM_JSON)
+                  else:
+                      self.send_response(200)
+                      self.send_header('Content-Type', 'text/html; charset=utf-8')
+                      self.send_header('Content-Length', str(len(SPA_HTML)))
+                      self.end_headers()
+                      self.wfile.write(SPA_HTML)
+
+          srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+          fport = srv.server_address[1]
+          threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+          proc = subprocess.Popen(
+              ['./target/release/vitna-browser', 'serve', '--bind', '127.0.0.1:19222', '--cdp', '--allow-loopback'],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+          )
+          try:
+              for _ in range(50):
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:19222/healthz', timeout=1) as r:
+                          if r.status == 200:
+                              break
+                  except Exception:
+                      time.sleep(0.05)
+
+              def post(path, payload):
+                  data = json.dumps(payload).encode()
+                  req = urllib.request.Request(
+                      f'http://127.0.0.1:19222{path}',
+                      data=data,
+                      headers={'Content-Type': 'application/json'},
+                  )
+                  t0 = time.perf_counter()
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      body = json.loads(r.read().decode())
+                  return (time.perf_counter() - t0) * 1000.0, body
+
+              url = f'http://127.0.0.1:{fport}/spa'
+              # Warmup
+              post('/v1/render', {'url': url, 'render': True, 'waitFor': '#name'})
+
+              render_ms, md_ms, extract_ms, shot_ms = [], [], [], []
+              for _ in range(25):
+                  ms, b = post('/v1/render', {'url': url, 'render': True, 'waitFor': '#name'})
+                  assert b['snapshot']['title'] == 'Lumen Field Kit'
+                  render_ms.append(ms)
+
+                  ms, b = post('/v1/markdown', {'url': url, 'render': True})
+                  assert 'Lumen Field Kit' in b['markdown']
+                  md_ms.append(ms)
+
+                  ms, b = post('/v1/extract', {'url': url, 'render': True, 'selectors': {'name': '#name', 'price': '#price'}})
+                  assert b['data']['price'] == '$49'
+                  extract_ms.append(ms)
+
+              for _ in range(10):
+                  ms, b = post('/v1/screenshot', {'url': url, 'render': True, 'viewport': {'width': 800, 'height': 600}})
+                  assert b['artifact']['contentType'] == 'image/png'
+                  assert b['artifact']['bytes'] > 100
+                  shot_ms.append(ms)
+
+              vm_hwm_kb = 0
+              with open(f'/proc/{proc.pid}/status') as f:
+                  for line in f:
+                      if line.startswith('VmHWM:'):
+                          vm_hwm_kb = int(line.split()[1])
+
+              size_bytes = os.path.getsize('./target/release/vitna-browser')
+              def summary(vals):
+                  vals = sorted(vals)
+                  p50 = statistics.median(vals)
+                  p95 = vals[min(len(vals) - 1, int(len(vals) * 0.95))]
+                  return {'p50Ms': round(p50, 2), 'p95Ms': round(p95, 2)}
+
+              report = {
+                  'binaryBytes': size_bytes,
+                  'binaryMiB': round(size_bytes / (1024 * 1024), 2),
+                  'peakRssMiB': round(vm_hwm_kb / 1024.0, 2),
+                  'renderSpa': summary(render_ms),
+                  'markdownSpa': summary(md_ms),
+                  'extractSelectorsSpa': summary(extract_ms),
+                  'screenshotPng800x600': summary(shot_ms),
+              }
+              print('VITNA_BROWSER_BENCHMARK_JSON=' + json.dumps(report))
+              assert report['binaryMiB'] < 30.0
+              assert report['peakRssMiB'] < 64.0
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+              srv.shutdown()
+          PY

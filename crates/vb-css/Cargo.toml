@@ -1,0 +1,9 @@
+[package]
+name = "vb-css"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vb-dom = { path = "../vb-dom" }
+serde.workspace = true

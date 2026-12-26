@@ -1,0 +1,10 @@
+[package]
+name = "vb-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vb-dom = { path = "../vb-dom" }
+vb-css = { path = "../vb-css" }
+taffy.workspace = true

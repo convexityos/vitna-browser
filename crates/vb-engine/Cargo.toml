@@ -1,0 +1,20 @@
+[package]
+name = "vb-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vb-net = { path = "../vb-net" }
+vb-dom = { path = "../vb-dom" }
+vb-css = { path = "../vb-css" }
+vb-js = { path = "../vb-js" }
+vb-layout = { path = "../vb-layout" }
+vb-paint = { path = "../vb-paint" }
+vb-extract = { path = "../vb-extract" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+url.workspace = true
+thiserror.workspace = true

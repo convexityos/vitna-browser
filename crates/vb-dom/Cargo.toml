@@ -1,0 +1,11 @@
+[package]
+name = "vb-dom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+html5ever.workspace = true
+markup5ever.workspace = true
+url.workspace = true
+serde.workspace = true
