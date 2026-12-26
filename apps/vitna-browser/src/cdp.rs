@@ -16,6 +16,8 @@ pub struct CdpDispatcher {
     active_target: String,
     next_id: u64,
     next_context_id: u64,
+    next_object_id: u64,
+    isolated_worlds: Vec<String>,
     browser_auto_attach: bool,
     page_events_enabled: bool,
     network_events_enabled: bool,
@@ -34,6 +36,8 @@ impl CdpDispatcher {
             active_target: default_target,
             next_id: 2,
             next_context_id: 1,
+            next_object_id: 1,
+            isolated_worlds: Vec::new(),
             browser_auto_attach: false,
             page_events_enabled: false,
             network_events_enabled: false,
@@ -284,6 +288,9 @@ impl CdpDispatcher {
                     .and_then(|v| v.as_str())
                     .unwrap_or("isolated")
                     .to_string();
+                if !world_name.is_empty() && !self.isolated_worlds.iter().any(|w| w == &world_name) {
+                    self.isolated_worlds.push(world_name.clone());
+                }
                 let ctx_id = self.next_context_id;
                 self.next_context_id += 1;
                 let url = self
@@ -311,6 +318,11 @@ impl CdpDispatcher {
                 Ok(json!({ "executionContextId": ctx_id }))
             }
             "Page.addScriptToEvaluateOnNewDocument" => {
+                if let Some(world_name) = params.get("worldName").and_then(|v| v.as_str()) {
+                    if !world_name.is_empty() && !self.isolated_worlds.iter().any(|w| w == world_name) {
+                        self.isolated_worlds.push(world_name.to_string());
+                    }
+                }
                 let sid = format!("script-{}", self.next_id);
                 self.next_id += 1;
                 Ok(json!({ "identifier": sid }))
@@ -496,6 +508,27 @@ impl CdpDispatcher {
                                         }),
                                         session_id.as_deref(),
                                     ));
+                                    for world_name in self.isolated_worlds.clone() {
+                                        let iso_id = self.next_context_id;
+                                        self.next_context_id += 1;
+                                        post_events.push(wrap_event(
+                                            "Runtime.executionContextCreated",
+                                            json!({
+                                                "context": {
+                                                    "id": iso_id,
+                                                    "origin": origin,
+                                                    "name": world_name,
+                                                    "uniqueId": format!("ctx-{iso_id}"),
+                                                    "auxData": {
+                                                        "isDefault": false,
+                                                        "type": "isolated",
+                                                        "frameId": target_id
+                                                    }
+                                                }
+                                            }),
+                                            session_id.as_deref(),
+                                        ));
+                                    }
                                 }
                                 post_events.push(wrap_event(
                                     "Page.lifecycleEvent",
@@ -546,13 +579,29 @@ impl CdpDispatcher {
                     .get("functionDeclaration")
                     .and_then(|v| v.as_str())
                     .unwrap_or("function() { return null; }");
+                let return_by_value = params
+                    .get("returnByValue")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let this_expr = match params.get("objectId").and_then(|v| v.as_str()) {
+                    Some(oid) => format!(
+                        "(globalThis.__vb_handles && globalThis.__vb_handles[{}])",
+                        serde_json::to_string(oid).unwrap_or_else(|_| "\"\"".into())
+                    ),
+                    None => "globalThis".to_string(),
+                };
                 let arg_list: Vec<String> = params
                     .get("arguments")
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
                             .map(|a| {
-                                if let Some(val) = a.get("value") {
+                                if let Some(oid) = a.get("objectId").and_then(|v| v.as_str()) {
+                                    format!(
+                                        "(globalThis.__vb_handles && globalThis.__vb_handles[{}])",
+                                        serde_json::to_string(oid).unwrap_or_else(|_| "\"\"".into())
+                                    )
+                                } else if let Some(val) = a.get("value") {
                                     serde_json::to_string(val).unwrap_or_else(|_| "undefined".into())
                                 } else if let Some(unser) = a.get("unserializableValue").and_then(|v| v.as_str()) {
                                     unser.to_string()
@@ -563,24 +612,18 @@ impl CdpDispatcher {
                             .collect()
                     })
                     .unwrap_or_default();
-                let expr = format!("({func_decl}).call(globalThis, {})", arg_list.join(", "));
+                let obj_id = format!("vb-obj-{}", self.next_object_id);
+                self.next_object_id += 1;
+                let wrapped = format!(
+                    "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);var __r=({func_decl}).call({this_expr}{comma}{args});if(__r===undefined)return{{type:\"undefined\"}};if(__r===null)return{{type:\"object\",subtype:\"null\",value:null}};var __t=typeof __r;if(__t===\"boolean\"||__t===\"number\"||__t===\"string\")return{{type:__t,value:__r}};if({rbv})return{{type:__t,value:__r}};globalThis.__vb_handles[{oid}]=__r;return{{type:__t,objectId:{oid},className:(__r&&__r.constructor&&__r.constructor.name)||\"Object\",description:String(__r)}};}})()",
+                    comma = if arg_list.is_empty() { "" } else { "," },
+                    args = arg_list.join(","),
+                    rbv = if return_by_value { "true" } else { "false" },
+                    oid = serde_json::to_string(&obj_id).unwrap_or_else(|_| "\"vb-obj\"".into()),
+                );
                 if let Some(page) = self.targets.get_mut(&target_id) {
-                    match page.evaluate_json(&expr).await {
-                        Ok(val) => {
-                            let js_type = match &val {
-                                Value::Null => "object",
-                                Value::Bool(_) => "boolean",
-                                Value::Number(_) => "number",
-                                Value::String(_) => "string",
-                                _ => "object",
-                            };
-                            Ok(json!({
-                                "result": {
-                                    "type": js_type,
-                                    "value": val
-                                }
-                            }))
-                        }
+                    match page.evaluate_json(&wrapped).await {
+                        Ok(remote_obj) => Ok(json!({ "result": remote_obj })),
                         Err(err) => Ok(json!({
                             "result": { "type": "object", "subtype": "error", "description": err },
                             "exceptionDetails": {
@@ -597,23 +640,21 @@ impl CdpDispatcher {
             }
             "Runtime.evaluate" => {
                 let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+                let return_by_value = params
+                    .get("returnByValue")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let obj_id = format!("vb-obj-{}", self.next_object_id);
+                self.next_object_id += 1;
+                let expr_json = serde_json::to_string(expr).unwrap_or_else(|_| "\"\"".into());
+                let wrapped = format!(
+                    "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);var __r=(0,eval)({expr_json});if(__r===undefined)return{{type:\"undefined\"}};if(__r===null)return{{type:\"object\",subtype:\"null\",value:null}};var __t=typeof __r;if(__t===\"boolean\"||__t===\"number\"||__t===\"string\")return{{type:__t,value:__r}};if({rbv})return{{type:__t,value:__r}};globalThis.__vb_handles[{oid}]=__r;return{{type:__t,objectId:{oid},className:(__r&&__r.constructor&&__r.constructor.name)||\"Object\",description:String(__r)}};}})()",
+                    rbv = if return_by_value { "true" } else { "false" },
+                    oid = serde_json::to_string(&obj_id).unwrap_or_else(|_| "\"vb-obj\"".into()),
+                );
                 if let Some(page) = self.targets.get_mut(&target_id) {
-                    match page.evaluate_json(expr).await {
-                        Ok(val) => {
-                            let js_type = match &val {
-                                Value::Null => "object",
-                                Value::Bool(_) => "boolean",
-                                Value::Number(_) => "number",
-                                Value::String(_) => "string",
-                                _ => "object",
-                            };
-                            Ok(json!({
-                                "result": {
-                                    "type": js_type,
-                                    "value": val
-                                }
-                            }))
-                        }
+                    match page.evaluate_json(&wrapped).await {
+                        Ok(remote_obj) => Ok(json!({ "result": remote_obj })),
                         Err(err) => Ok(json!({
                             "result": { "type": "object", "subtype": "error", "description": err },
                             "exceptionDetails": {
