@@ -665,6 +665,7 @@ fn decode_body(raw: &[u8], encoding: &str, max_bytes: usize) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn ssrf_blocks_private_and_metadata_ips() {
