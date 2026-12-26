@@ -20,16 +20,17 @@ Headless Chromium ships 300+ MB of binaries, spawns multi-process trees, and con
 
 ## Measured Performance (Ubuntu 26.04 CI Release Build)
 
-Verified directly in GitHub Actions CI ([run 51896649654](https://github.com/convexityos/vitna-browser/actions/runs/51896649654), commit `e16cc10`, `rustc 1.101.0`, `ubuntu-26.04 x86_64`, `cargo test --workspace` 11/11 passing; see [docs/CONFORMANCE.md](docs/CONFORMANCE.md)):
+Verified directly in GitHub Actions CI ([run 51909178223](https://github.com/convexityos/vitna-browser/actions/runs/51909178223), commit `a02102f`, `rustc 1.101.0`, `ubuntu-26.04 x86_64`, `cargo test --workspace` 11/11 passing + live Playwright `chromium.connectOverCDP` passing; see [docs/CONFORMANCE.md](docs/CONFORMANCE.md)):
 
 | Metric | Measured Result |
 | --- | ---: |
-| Single stripped release binary (`target/release/vitna-browser`) | **7.22 MiB** (`7,573,352` bytes) |
-| Peak RSS across 85 live SPA render/extract/PNG requests (`VmHWM`) | **39.84 MiB** |
-| JS + `fetch()` SPA full render (`POST /v1/render`, 25x) | **6.73 ms** p50 / **9.72 ms** p95 |
-| JS + `fetch()` SPA Markdown (`POST /v1/markdown`, 25x) | **6.95 ms** p50 / **10.83 ms** p95 |
-| JS + `fetch()` SPA selector extraction (`POST /v1/extract`, 25x) | **6.72 ms** p50 / **9.08 ms** p95 |
-| 800x600 layout + software PNG screenshot (`POST /v1/screenshot`, 10x) | **16.97 ms** p50 / **19.52 ms** p95 |
+| Single stripped release binary (`target/release/vitna-browser`) | **7.29 MiB** (`7,644,032` bytes) |
+| Peak RSS across 85 live SPA render/extract/PNG requests (`VmHWM`) | **41.45 MiB** (`39.84 MiB` on `e16cc10`) |
+| JS + `fetch()` SPA full render (`POST /v1/render`, 25x) | **4.65 ms** p50 / **7.24 ms** p95 |
+| JS + `fetch()` SPA Markdown (`POST /v1/markdown`, 25x) | **4.70 ms** p50 / **6.26 ms** p95 |
+| JS + `fetch()` SPA selector extraction (`POST /v1/extract`, 25x) | **4.73 ms** p50 / **6.72 ms** p95 |
+| 800x600 layout + software PNG screenshot (`POST /v1/screenshot`, 10x) | **10.53 ms** p50 / **13.43 ms** p95 |
+| Live Playwright `chromium.connectOverCDP` (`goto` + `title` + `evaluate` + `screenshot`) | **PASS** (173 ms total, `37,903` PNG bytes) |
 
 ## Scope and Non-Goals
 

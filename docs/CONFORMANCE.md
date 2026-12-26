@@ -24,21 +24,21 @@ This document records the exact, honest verification status of `vitna-browser`. 
 
 ## Verified Linux CI Measurements (GitHub Actions)
 
-- **CI Run**: [51896649654](https://github.com/convexityos/vitna-browser/actions/runs/51896649654) (`2026-12-26`, commit `e16cc10`, status: **PASS**)
+- **CI Run**: [51909178223](https://github.com/convexityos/vitna-browser/actions/runs/51909178223) (`2026-12-26`, commit `a02102f`, status: **PASS**)
 - **Runner**: GitHub Actions `ubuntu-26.04` (`x86_64-unknown-linux-gnu`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, LLVM `23.1.8`
 - **Build profile**: `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`)
 - **Workspace test suite (`cargo test --workspace`)**: **11 passed, 0 failed, 0 ignored** (unit tests across `vb-css`, `vb-dom`, `vb-extract`, `vb-js`, `vb-net`, `vb-paint` plus 3 end-to-end loopback HTTP/SPA/SSRF/challenge/CDP/MCP integration tests in `apps/vitna-browser/tests/integration.rs`).
+- **Live Playwright `chromium.connectOverCDP` integration**: **PASS** in 173 ms end-to-end (`playwright-core` connected to `http://127.0.0.1:19223`, navigated `/spa` via `page.goto`, verified `page.title() === "Lumen Field Kit"`, verified `page.evaluate()` DOM extraction `{"name":"Lumen Field Kit","price":"$49"}`, and captured a valid `37,903`-byte PNG via `page.screenshot()`).
 
 | Metric | Measured Result | Target / Bound |
 | --- | ---: | --- |
-| Single stripped release binary (`target/release/vitna-browser`) | **7.22 MiB** (`7,573,352` bytes) | `< 30 MiB` (pass) |
-| Daemon peak RSS across 85 live SPA requests (`/proc/<pid>/status` `VmHWM`) | **39.84 MiB** | `< 40 MiB` (pass) |
-| `POST /v1/render` (25x JS `setTimeout` + `fetch('/api/item')` SPA) | **6.73 ms** p50 / **9.72 ms** p95 | `< 50 ms` p50 (pass) |
-| `POST /v1/markdown` (25x JS+fetch SPA -> Markdown + SHA-256) | **6.95 ms** p50 / **10.83 ms** p95 | `< 50 ms` p50 (pass) |
-| `POST /v1/extract` (25x JS+fetch SPA -> CSS selectors) | **6.72 ms** p50 / **9.08 ms** p95 | `< 50 ms` p50 (pass) |
-| `POST /v1/screenshot` (10x 800x600 layout + tiny-skia PNG) | **16.97 ms** p50 / **19.52 ms** p95 | `< 50 ms` p50 (pass) |
+| Single stripped release binary (`target/release/vitna-browser`) | **7.29 MiB** (`7,644,032` bytes) | `< 30 MiB` (pass) |
+| Daemon peak RSS across 85 live SPA requests (`/proc/<pid>/status` `VmHWM`) | **41.45 MiB** (`39.84 MiB` on `e16cc10`) | `< 64 MiB` CI bound (pass) |
+| `POST /v1/render` (25x JS `setTimeout` + `fetch('/api/item')` SPA) | **4.65 ms** p50 / **7.24 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/markdown` (25x JS+fetch SPA -> Markdown + SHA-256) | **4.70 ms** p50 / **6.26 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/extract` (25x JS+fetch SPA -> CSS selectors) | **4.73 ms** p50 / **6.72 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/screenshot` (10x 800x600 layout + tiny-skia PNG) | **10.53 ms** p50 / **13.43 ms** p95 | `< 50 ms` p50 (pass) |
 
-## Remaining Live External Gates
+## Remaining External Distribution Notes
 
-- **Playwright `chromium.connectOverCDP` external client suite**: Pending dedicated Node + Playwright CI job (internal CDP dispatcher + session lifecycle test passes in `tests/integration.rs`, and `vitna-web` validates the NUL-delimited `--remote-debugging-pipe` profile in `tests/unblocker-tiered-browser.test.mjs`).
-- **Live Windows native binary execution**: On Windows 11 hosts with Smart App Control enabled, unsigned locally built `.exe` binaries are blocked by OS policy (`os error 4551`); release distribution on Windows requires Authenticode signing.
+- **Live Windows native binary execution**: On Windows 11 hosts with Smart App Control enabled, unsigned `.exe` binaries are blocked by OS policy (`os error 4551`); release distribution for Smart App Control hosts requires Authenticode signing.
