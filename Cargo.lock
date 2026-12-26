@@ -2727,7 +2727,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vb-css"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "vb-dom",
@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "vb-dom"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "html5ever",
  "markup5ever",
@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "vb-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "serde",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "vb-extract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "serde",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "vb-js"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "boa_engine",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "vb-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "taffy",
  "vb-css",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "vb-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "brotli",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "vb-paint"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jpeg-encoder",
  "png",
@@ -2838,7 +2838,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vitna-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
