@@ -57,6 +57,9 @@ impl CdpDispatcher {
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let session_id = msg.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+        if std::env::var_os("VITNA_CDP_TRACE").is_some() {
+            eprintln!("vitna-browser cdp <- id={id:?} sid={session_id:?} method={method}");
+        }
 
         let mut out: Vec<Value> = Vec::new();
         let target_id = self.resolve_target(session_id.as_deref());
@@ -83,7 +86,8 @@ impl CdpDispatcher {
                             "title": page.title(),
                             "url": page.url(),
                             "attached": self.sessions.values().any(|v| v == tid),
-                            "canAccessOpener": false
+                            "canAccessOpener": false,
+                            "browserContextId": "default"
                         })
                     })
                     .collect();
@@ -103,7 +107,8 @@ impl CdpDispatcher {
                             "title": page.title(),
                             "url": page.url(),
                             "attached": true,
-                            "canAccessOpener": false
+                            "canAccessOpener": false,
+                            "browserContextId": "default"
                         }
                     }))
                 } else {
@@ -144,7 +149,8 @@ impl CdpDispatcher {
                                         "title": page.title(),
                                         "url": page.url(),
                                         "attached": true,
-                                        "canAccessOpener": false
+                                        "canAccessOpener": false,
+                                        "browserContextId": "default"
                                     },
                                     "waitingForDebugger": false
                                 }
@@ -181,7 +187,8 @@ impl CdpDispatcher {
                                         "title": title,
                                         "url": current_url,
                                         "attached": true,
-                                        "canAccessOpener": false
+                                        "canAccessOpener": false,
+                                        "browserContextId": params.get("browserContextId").and_then(|v| v.as_str()).unwrap_or("default")
                                     },
                                     "waitingForDebugger": false
                                 }
