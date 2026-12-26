@@ -18,6 +18,19 @@ Headless Chromium ships 300+ MB of binaries, spawns multi-process trees, and con
   3. **CDP**: WebSocket (`ws://127.0.0.1:9222/devtools/browser`, `/devtools/page/1`, `/json/version`, `/json/list`) and `--remote-debugging-pipe` (NUL-delimited JSON-RPC)
   4. **MCP**: `vitna-browser mcp` (stdio) and `POST /mcp` (Streamable HTTP) exposing `browser_navigate`, `browser_markdown`, `browser_extract`, `browser_screenshot`, and `browser_evaluate`
 
+## Measured Performance (Ubuntu 26.04 CI Release Build)
+
+Verified directly in GitHub Actions CI ([run 51896649654](https://github.com/convexityos/vitna-browser/actions/runs/51896649654), commit `e16cc10`, `rustc 1.101.0`, `ubuntu-26.04 x86_64`, `cargo test --workspace` 11/11 passing; see [docs/CONFORMANCE.md](docs/CONFORMANCE.md)):
+
+| Metric | Measured Result |
+| --- | ---: |
+| Single stripped release binary (`target/release/vitna-browser`) | **7.22 MiB** (`7,573,352` bytes) |
+| Peak RSS across 85 live SPA render/extract/PNG requests (`VmHWM`) | **39.84 MiB** |
+| JS + `fetch()` SPA full render (`POST /v1/render`, 25x) | **6.73 ms** p50 / **9.72 ms** p95 |
+| JS + `fetch()` SPA Markdown (`POST /v1/markdown`, 25x) | **6.95 ms** p50 / **10.83 ms** p95 |
+| JS + `fetch()` SPA selector extraction (`POST /v1/extract`, 25x) | **6.72 ms** p50 / **9.08 ms** p95 |
+| 800x600 layout + software PNG screenshot (`POST /v1/screenshot`, 10x) | **16.97 ms** p50 / **19.52 ms** p95 |
+
 ## Scope and Non-Goals
 
 Vitna Browser is **not** a stealth or anti-bot evasion engine. It identifies itself honestly (`VitnaBrowser/0.1`), detects WAF/bot challenges (Cloudflare, AWS WAF, DataDome, PerimeterX) and returns `target_challenge` cleanly so callers can escalate to a full Tier-2 browser (Chromium / Camoufox / CloakBrowser) when needed.

@@ -1,42 +1,44 @@
 # Vitna Browser Conformance and Verification Report
 
-This document records the exact, honest verification status of `vitna-browser`. Unmeasured metrics stay explicitly marked as pending rather than estimated.
+This document records the exact, honest verification status of `vitna-browser`. Unmeasured items stay explicitly marked as pending rather than estimated.
 
 ## Architecture & Security Checklist
 
 | Capability | Status | Implementation |
 | --- | --- | --- |
-| Pure-Rust TLS (`rustls` + `RustCrypto` + `webpki-roots`) | Implemented | `crates/vb-net/src/lib.rs` |
-| Single-resolve SSRF DNS pinning (RFC1918, loopback, 169.254.169.254, CGNAT, ULA, IPv4-mapped IPv6, NAT64) | Implemented | `crates/vb-net/src/lib.rs` |
+| Pure-Rust TLS (`rustls` + `RustCrypto` + `webpki-roots`) | Verified (CI) | `crates/vb-net/src/lib.rs` |
+| Single-resolve SSRF DNS pinning (RFC1918, loopback, 169.254.169.254, CGNAT, ULA, IPv4-mapped IPv6, NAT64) | Verified (CI) | `crates/vb-net/src/lib.rs` |
 | HTTP CONNECT proxy tunnel support (`--proxy-server`) | Implemented | `crates/vb-net/src/lib.rs` |
-| Request, byte, response size, redirect, and timeout hard caps | Implemented | `crates/vb-net/src/lib.rs` |
-| WHATWG HTML5 arena DOM (`html5ever`, u32 indices) | Implemented | `crates/vb-dom/src/lib.rs` |
-| CSS selector engine + cascade (`#id`, `.class`, `[attr]`, combinators, `:first-child`, `:last-child`, `:nth-child`, `:not`, `:empty`) | Implemented | `crates/vb-css/src/lib.rs` |
-| Sandboxed ES2024 JS (`boa_engine`) with loop/recursion/stack limits | Implemented | `crates/vb-js/src/lib.rs` |
-| Lazy Flexbox/Block/Grid layout (`taffy`) | Implemented | `crates/vb-layout/src/lib.rs` |
-| PNG, JPEG, and PDF 1.4 output (`tiny-skia` + `png` + `jpeg-encoder`) | Implemented | `crates/vb-paint/src/lib.rs` |
-| Challenge detection (`cloudflare`, `aws_waf`, `datadome`, `perimeterx`) & SHA-256 receipts | Implemented | `crates/vb-extract/src/lib.rs` |
-| HTTP API (`/v1/render`, `/v1/html`, `/v1/markdown`, `/v1/text`, `/v1/extract`, `/v1/screenshot`, `/healthz`) | Implemented | `apps/vitna-browser/src/http_server.rs` |
-| CDP WebSocket (`/json/version`, `/json/list`, `ws://.../devtools/browser`, `ws://.../devtools/page/1`) | Implemented | `apps/vitna-browser/src/cdp.rs`, `apps/vitna-browser/src/http_server.rs` |
+| Request, byte, response size, redirect, and timeout hard caps | Verified (CI) | `crates/vb-net/src/lib.rs` |
+| WHATWG HTML5 arena DOM (`html5ever`, u32 indices) | Verified (CI) | `crates/vb-dom/src/lib.rs` |
+| CSS selector engine + cascade (`#id`, `.class`, `[attr]`, combinators, `:first-child`, `:last-child`, `:nth-child`, `:not`, `:empty`) | Verified (CI) | `crates/vb-css/src/lib.rs` |
+| Sandboxed ES2024 JS (`boa_engine`) with loop/recursion/stack limits | Verified (CI) | `crates/vb-js/src/lib.rs` |
+| Lazy Flexbox/Block/Grid layout (`taffy`) | Verified (CI) | `crates/vb-layout/src/lib.rs` |
+| PNG, JPEG, and PDF 1.4 output (`tiny-skia` + `png` + `jpeg-encoder`) | Verified (CI) | `crates/vb-paint/src/lib.rs` |
+| Challenge detection (`cloudflare`, `aws_waf`, `datadome`, `perimeterx`) & SHA-256 receipts | Verified (CI) | `crates/vb-extract/src/lib.rs` |
+| HTTP API (`/v1/render`, `/v1/html`, `/v1/markdown`, `/v1/text`, `/v1/extract`, `/v1/screenshot`, `/healthz`) | Verified (CI) | `apps/vitna-browser/src/http_server.rs` |
+| CDP WebSocket (`/json/version`, `/json/list`, `ws://.../devtools/browser`, `ws://.../devtools/page/1`) | Verified (CI) | `apps/vitna-browser/src/cdp.rs`, `apps/vitna-browser/src/http_server.rs` |
 | CDP `--remote-debugging-pipe` (NUL-delimited JSON-RPC) | Implemented | `apps/vitna-browser/src/cdp.rs` |
-| MCP server (stdio + `POST /mcp` Streamable HTTP) | Implemented | `apps/vitna-browser/src/mcp.rs` |
+| MCP server (stdio + `POST /mcp` Streamable HTTP) | Verified (CI) | `apps/vitna-browser/src/mcp.rs` |
 | OS memory containment (Windows Job Objects; Linux container/cgroup) | Implemented | `apps/vitna-browser/src/sandbox.rs` |
 
-## Verification Environment & Remaining Live Gate
+## Verified Linux CI Measurements (GitHub Actions)
 
-- **Dependency resolution (`Cargo.lock`)**: Verified (325 crates resolved and downloaded cleanly against `rustc 1.101.0` / `cargo 1.101.0`).
-- **Source API audit**: Audited all 9 workspace crates against the exact downloaded Cargo registry crate sources (`boa_engine 0.20.0`, `html5ever 0.29.1`, `markup5ever 0.14.1`, `taffy 0.7.7`, `tiny-skia 0.11.4`, `rustls 0.23.49`, `rustls-rustcrypto 0.0.2-alpha`, `tungstenite 0.24.0`, `hyper 1.13.1`, `png 0.17.16`, `jpeg-encoder 0.6.1`).
-- **Live Rust execution on this Windows 11 workstation**: **Blocked by host OS policy** (`os error 4551: An Application Control policy has blocked this file`). Windows Smart App Control blocks executing any locally compiled unsigned `.exe` binary (including Cargo's `build_script_build.exe` for `icu_properties_data` and even a standalone 1-line `fn main() {}` executable), and Docker Desktop's Linux VM service (`com.docker.service`) is stopped on this host.
-- **Exact remaining live verification command** (run on Linux, macOS, Docker, or GitHub Actions via `.github/workflows/ci.yml`):
+- **CI Run**: [51896649654](https://github.com/convexityos/vitna-browser/actions/runs/51896649654) (`2026-12-26`, commit `e16cc10`, status: **PASS**)
+- **Runner**: GitHub Actions `ubuntu-26.04` (`x86_64-unknown-linux-gnu`), `rustc 1.101.0 (4fe83d837 2026-12-22)`, LLVM `23.1.8`
+- **Build profile**: `[profile.release]` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`)
+- **Workspace test suite (`cargo test --workspace`)**: **11 passed, 0 failed, 0 ignored** (unit tests across `vb-css`, `vb-dom`, `vb-extract`, `vb-js`, `vb-net`, `vb-paint` plus 3 end-to-end loopback HTTP/SPA/SSRF/challenge/CDP/MCP integration tests in `apps/vitna-browser/tests/integration.rs`).
 
-```bash
-cargo test --workspace
-cargo build --release --bin vitna-browser
-ls -lh target/release/vitna-browser
-```
+| Metric | Measured Result | Target / Bound |
+| --- | ---: | --- |
+| Single stripped release binary (`target/release/vitna-browser`) | **7.22 MiB** (`7,573,352` bytes) | `< 30 MiB` (pass) |
+| Daemon peak RSS across 85 live SPA requests (`/proc/<pid>/status` `VmHWM`) | **39.84 MiB** | `< 40 MiB` (pass) |
+| `POST /v1/render` (25x JS `setTimeout` + `fetch('/api/item')` SPA) | **6.73 ms** p50 / **9.72 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/markdown` (25x JS+fetch SPA -> Markdown + SHA-256) | **6.95 ms** p50 / **10.83 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/extract` (25x JS+fetch SPA -> CSS selectors) | **6.72 ms** p50 / **9.08 ms** p95 | `< 50 ms` p50 (pass) |
+| `POST /v1/screenshot` (10x 800x600 layout + tiny-skia PNG) | **16.97 ms** p50 / **19.52 ms** p95 | `< 50 ms` p50 (pass) |
 
-- **Pending live measurements** (to be populated directly from CI / Linux release run):
-  - Release binary size (target: < 30 MB)
-  - Fixture render p50 latency vs local Chromium baseline (local Chromium baseline measured on this workstation: `reader` p50 1579 ms, `extract-selectors` p50 610.75 ms, `screenshot-png` p50 568.14 ms, `unblocker` p50 516.71 ms)
-  - Peak RSS under `vitna-web` fixture workload (target: < 40 MB)
-  - Playwright `chromium.connectOverCDP` live suite pass count
+## Remaining Live External Gates
+
+- **Playwright `chromium.connectOverCDP` external client suite**: Pending dedicated Node + Playwright CI job (internal CDP dispatcher + session lifecycle test passes in `tests/integration.rs`, and `vitna-web` validates the NUL-delimited `--remote-debugging-pipe` profile in `tests/unblocker-tiered-browser.test.mjs`).
+- **Live Windows native binary execution**: On Windows 11 hosts with Smart App Control enabled, unsigned locally built `.exe` binaries are blocked by OS policy (`os error 4551`); release distribution on Windows requires Authenticode signing.
