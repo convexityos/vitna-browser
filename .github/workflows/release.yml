@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target.os }} - ${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - os: linux
+            arch: x86_64
+            runner: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin: vitna-browser
+          - os: linux
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: vitna-browser
+          - os: macos
+            arch: aarch64
+            runner: macos-15
+            triple: aarch64-apple-darwin
+            ext: tar.gz
+            bin: vitna-browser
+          - os: windows
+            arch: x86_64
+            runner: windows-latest
+            triple: x86_64-pc-windows-msvc
+            ext: zip
+            bin: vitna-browser.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target.triple }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target.triple }}
+      - name: Build stripped release binary
+        shell: bash
+        run: cargo build --locked --release --target ${{ matrix.target.triple }} --bin vitna-browser
+      - name: Package Unix archive
+        if: matrix.target.os != 'windows'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TRIPLE: ${{ matrix.target.triple }}
+        run: |
+          mkdir -p dist
+          ARCHIVE="vitna-browser-${TAG}-${TRIPLE}.tar.gz"
+          tar -C "target/${TRIPLE}/release" -czf "dist/${ARCHIVE}" vitna-browser
+          ls -lh "dist/${ARCHIVE}"
+      - name: Package Windows archive
+        if: matrix.target.os == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TRIPLE: ${{ matrix.target.triple }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $archive = "vitna-browser-$($env:TAG)-$($env:TRIPLE).zip"
+          Compress-Archive -Path "target/$($env:TRIPLE)/release/vitna-browser.exe" -DestinationPath "dist/$archive"
+          Get-Item "dist/$archive"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target.triple }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum vitna-browser-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "vitna-browser ${TAG}" \
+              --generate-notes
+          fi

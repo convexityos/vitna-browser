@@ -143,3 +143,87 @@ jobs:
               proc.wait(timeout=5)
               srv.shutdown()
           PY
+      - name: Verify live Playwright chromium.connectOverCDP integration
+        run: |
+          npm --prefix /tmp/pw-cdp-test install --no-save playwright-core
+          NODE_PATH=/tmp/pw-cdp-test/node_modules node - <<'JS'
+          const http = require('node:http');
+          const { spawn } = require('node:child_process');
+          const { chromium } = require('playwright-core');
+
+          const SPA_HTML = `<!doctype html><html><head><title>Before</title></head><body>
+          <main id="app">Loading</main>
+          <script>
+          setTimeout(() => {
+            fetch('/api/item').then(r => r.json()).then(d => {
+              document.title = d.name;
+              document.querySelector('#app').innerHTML =
+                '<h1 id="name">' + d.name + '</h1><p id="price">' + d.price + '</p>';
+            });
+          }, 5);
+          </script></body></html>`;
+
+          async function main() {
+            const fixture = http.createServer((req, res) => {
+              if (req.url === '/api/item') {
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ name: 'Lumen Field Kit', price: '$49' }));
+                return;
+              }
+              res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+              res.end(SPA_HTML);
+            });
+            await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve));
+            const fport = fixture.address().port;
+
+            const proc = spawn(
+              './target/release/vitna-browser',
+              ['serve', '--bind', '127.0.0.1:19223', '--cdp', '--allow-loopback'],
+              { stdio: ['ignore', 'pipe', 'pipe'] },
+            );
+
+            try {
+              for (let i = 0; i < 60; i++) {
+                try {
+                  const r = await fetch('http://127.0.0.1:19223/healthz');
+                  if (r.ok) break;
+                } catch {}
+                await new Promise((r) => setTimeout(r, 50));
+              }
+
+              const browser = await chromium.connectOverCDP('http://127.0.0.1:19223');
+              try {
+                const contexts = browser.contexts();
+                if (!contexts.length) throw new Error('expected at least one CDP browser context');
+                const page = contexts[0].pages()[0] || (await contexts[0].newPage());
+                await page.goto(`http://127.0.0.1:${fport}/spa`, { waitUntil: 'domcontentloaded' });
+                const title = await page.title();
+                const extracted = await page.evaluate(() => ({
+                  name: document.querySelector('#name')?.textContent || '',
+                  price: document.querySelector('#price')?.textContent || '',
+                }));
+                const png = await page.screenshot({ type: 'png' });
+                if (title !== 'Lumen Field Kit') {
+                  throw new Error(`unexpected Playwright CDP title: ${title}`);
+                }
+                if (extracted.name !== 'Lumen Field Kit' || extracted.price !== '$49') {
+                  throw new Error(`unexpected Playwright CDP eval: ${JSON.stringify(extracted)}`);
+                }
+                if (png.length < 100 || png[0] !== 0x89 || png[1] !== 0x50 || png[2] !== 0x4e || png[3] !== 0x47) {
+                  throw new Error(`invalid PNG bytes from Playwright screenshot (${png.length} bytes)`);
+                }
+                console.log('PLAYWRIGHT_CDP_OK=' + JSON.stringify({ title, extracted, pngBytes: png.length }));
+              } finally {
+                await browser.close();
+              }
+            } finally {
+              proc.kill('SIGTERM');
+              fixture.close();
+            }
+          }
+
+          main().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          JS

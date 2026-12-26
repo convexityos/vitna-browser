@@ -15,8 +15,11 @@ pub struct CdpDispatcher {
     sessions: HashMap<String, String>, // sessionId -> targetId
     active_target: String,
     next_id: u64,
+    next_context_id: u64,
+    browser_auto_attach: bool,
     page_events_enabled: bool,
     network_events_enabled: bool,
+    runtime_events_enabled: bool,
 }
 
 impl CdpDispatcher {
@@ -30,8 +33,11 @@ impl CdpDispatcher {
             sessions: HashMap::new(),
             active_target: default_target,
             next_id: 2,
+            next_context_id: 1,
+            browser_auto_attach: false,
             page_events_enabled: false,
             network_events_enabled: false,
+            runtime_events_enabled: false,
         })
     }
 
@@ -77,8 +83,7 @@ impl CdpDispatcher {
                             "title": page.title(),
                             "url": page.url(),
                             "attached": self.sessions.values().any(|v| v == tid),
-                            "canAccessOpener": false,
-                            "browserContextId": "default"
+                            "canAccessOpener": false
                         })
                     })
                     .collect();
@@ -98,15 +103,14 @@ impl CdpDispatcher {
                             "title": page.title(),
                             "url": page.url(),
                             "attached": true,
-                            "canAccessOpener": false,
-                            "browserContextId": "default"
+                            "canAccessOpener": false
                         }
                     }))
                 } else {
                     Err((-32000, "Target not found".into()))
                 }
             }
-            "Target.getBrowserContexts" => Ok(json!({ "browserContextIds": ["default"] })),
+            "Target.getBrowserContexts" => Ok(json!({ "browserContextIds": [] })),
             "Target.createBrowserContext" => {
                 let cid = format!("ctx-{}", self.next_id);
                 self.next_id += 1;
@@ -116,28 +120,36 @@ impl CdpDispatcher {
             "Target.setDiscoverTargets" => Ok(json!({})),
             "Target.setAutoAttach" => {
                 let flatten = params.get("flatten").and_then(|v| v.as_bool()).unwrap_or(true);
-                if flatten {
-                    let tid = self.active_target.clone();
-                    let sid = format!("session-{}", self.next_id);
-                    self.next_id += 1;
-                    self.sessions.insert(sid.clone(), tid.clone());
-                    if let Some(page) = self.targets.get(&tid) {
-                        out.push(json!({
-                            "method": "Target.attachedToTarget",
-                            "params": {
-                                "sessionId": sid,
-                                "targetInfo": {
-                                    "targetId": tid,
-                                    "type": "page",
-                                    "title": page.title(),
-                                    "url": page.url(),
-                                    "attached": true,
-                                    "canAccessOpener": false,
-                                    "browserContextId": "default"
-                                },
-                                "waitingForDebugger": false
-                            }
-                        }));
+                let auto_attach = params.get("autoAttach").and_then(|v| v.as_bool()).unwrap_or(true);
+                if session_id.is_none() {
+                    self.browser_auto_attach = auto_attach;
+                }
+                if flatten && auto_attach && session_id.is_none() {
+                    let existing_targets: Vec<String> = self.targets.keys().cloned().collect();
+                    for tid in existing_targets {
+                        if self.sessions.values().any(|v| v == &tid) {
+                            continue;
+                        }
+                        let sid = format!("session-{}", self.next_id);
+                        self.next_id += 1;
+                        self.sessions.insert(sid.clone(), tid.clone());
+                        if let Some(page) = self.targets.get(&tid) {
+                            out.push(json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": sid,
+                                    "targetInfo": {
+                                        "targetId": tid,
+                                        "type": "page",
+                                        "title": page.title(),
+                                        "url": page.url(),
+                                        "attached": true,
+                                        "canAccessOpener": false
+                                    },
+                                    "waitingForDebugger": false
+                                }
+                            }));
+                        }
                     }
                 }
                 Ok(json!({}))
@@ -151,8 +163,30 @@ impl CdpDispatcher {
                         if url != "about:blank" && !url.is_empty() {
                             let _ = page.navigate(url).await;
                         }
+                        let title = page.title().to_string();
+                        let current_url = page.url().to_string();
                         self.targets.insert(tid.clone(), page);
                         self.active_target = tid.clone();
+                        if self.browser_auto_attach {
+                            let sid = format!("session-{}", self.next_id);
+                            self.next_id += 1;
+                            self.sessions.insert(sid.clone(), tid.clone());
+                            out.push(json!({
+                                "method": "Target.attachedToTarget",
+                                "params": {
+                                    "sessionId": sid,
+                                    "targetInfo": {
+                                        "targetId": tid,
+                                        "type": "page",
+                                        "title": title,
+                                        "url": current_url,
+                                        "attached": true,
+                                        "canAccessOpener": false
+                                    },
+                                    "waitingForDebugger": false
+                                }
+                            }));
+                        }
                         Ok(json!({ "targetId": tid }))
                     }
                     Err(e) => Err((-32000, e)),
@@ -203,11 +237,105 @@ impl CdpDispatcher {
                 self.network_events_enabled = true;
                 Ok(json!({}))
             }
-            "Runtime.enable" | "DOM.enable" | "Security.enable" | "Log.enable" | "CSS.enable"
-            | "Page.setLifecycleEventsEnabled" | "Page.setBypassCSP" | "Page.addScriptToEvaluateOnNewDocument"
-            | "Network.setExtraHTTPHeaders" | "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride"
-            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Fetch.enable" | "Fetch.disable"
-            | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" => Ok(json!({})),
+            "Runtime.enable" => {
+                self.runtime_events_enabled = true;
+                let ctx_id = self.next_context_id;
+                self.next_context_id += 1;
+                let url = self
+                    .targets
+                    .get(&target_id)
+                    .map(|p| p.url().to_string())
+                    .unwrap_or_else(|| "about:blank".to_string());
+                out.push(wrap_event(
+                    "Runtime.executionContextCreated",
+                    json!({
+                        "context": {
+                            "id": ctx_id,
+                            "origin": url,
+                            "name": "",
+                            "uniqueId": format!("ctx-{ctx_id}"),
+                            "auxData": {
+                                "isDefault": true,
+                                "type": "default",
+                                "frameId": target_id
+                            }
+                        }
+                    }),
+                    session_id.as_deref(),
+                ));
+                Ok(json!({}))
+            }
+            "Page.createIsolatedWorld" => {
+                let frame_id = params
+                    .get("frameId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&target_id)
+                    .to_string();
+                let world_name = params
+                    .get("worldName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("isolated")
+                    .to_string();
+                let ctx_id = self.next_context_id;
+                self.next_context_id += 1;
+                let url = self
+                    .targets
+                    .get(&target_id)
+                    .map(|p| p.url().to_string())
+                    .unwrap_or_else(|| "about:blank".to_string());
+                out.push(wrap_event(
+                    "Runtime.executionContextCreated",
+                    json!({
+                        "context": {
+                            "id": ctx_id,
+                            "origin": url,
+                            "name": world_name,
+                            "uniqueId": format!("ctx-{ctx_id}"),
+                            "auxData": {
+                                "isDefault": false,
+                                "type": "isolated",
+                                "frameId": frame_id
+                            }
+                        }
+                    }),
+                    session_id.as_deref(),
+                ));
+                Ok(json!({ "executionContextId": ctx_id }))
+            }
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let sid = format!("script-{}", self.next_id);
+                self.next_id += 1;
+                Ok(json!({ "identifier": sid }))
+            }
+            "Page.getLayoutMetrics" => {
+                let (w, h) = (1440.0, 960.0);
+                Ok(json!({
+                    "layoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h },
+                    "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h, "scale": 1, "zoom": 1 },
+                    "contentSize": { "x": 0, "y": 0, "width": w, "height": h },
+                    "cssLayoutViewport": { "pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h },
+                    "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": w, "clientHeight": h, "scale": 1, "zoom": 1 },
+                    "cssContentSize": { "x": 0, "y": 0, "width": w, "height": h }
+                }))
+            }
+            "Browser.getWindowForTarget" => Ok(json!({
+                "windowId": 1,
+                "bounds": { "left": 0, "top": 0, "width": 1440, "height": 960, "windowState": "normal" }
+            })),
+            "DOM.enable" | "Security.enable" | "Log.enable" | "CSS.enable"
+            | "Page.setLifecycleEventsEnabled" | "Page.setBypassCSP"
+            | "Page.setInterceptFileChooserDialog" | "Page.bringToFront" | "Page.setAdBlockingEnabled"
+            | "Page.setFontSizes" | "Page.setFontFamilies" | "Page.removeScriptToEvaluateOnNewDocument"
+            | "Network.setExtraHTTPHeaders" | "Network.setUserAgentOverride" | "Network.setCacheDisabled"
+            | "Network.setBypassServiceWorker" | "Emulation.setUserAgentOverride"
+            | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride"
+            | "Emulation.setFocusEmulationEnabled" | "Emulation.setEmulatedMedia"
+            | "Emulation.setScriptExecutionDisabled" | "Emulation.setTouchEmulationEnabled"
+            | "Emulation.setDefaultBackgroundColorOverride" | "Security.setIgnoreCertificateErrors"
+            | "Fetch.enable" | "Fetch.disable" | "Audits.enable" | "Inspector.enable"
+            | "Overlay.enable" | "Debugger.enable" | "Runtime.addBinding" | "Runtime.removeBinding"
+            | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" | "Runtime.discardConsoleEntries"
+            | "DOM.describeNode" | "Page.setWebLifecycleState" => Ok(json!({})),
             "Page.getFrameTree" => {
                 let page = self.targets.get(&target_id);
                 let url = page.map(|p| p.url()).unwrap_or("about:blank");
@@ -249,9 +377,55 @@ impl CdpDispatcher {
                                 session_id.as_deref(),
                             ));
                             if self.page_events_enabled {
+                                let loader_id = format!("loader-{}", self.next_id);
+                                self.next_id += 1;
+                                out.push(wrap_event(
+                                    "Page.frameStartedLoading",
+                                    json!({ "frameId": target_id }),
+                                    session_id.as_deref(),
+                                ));
                                 out.push(wrap_event(
                                     "Page.frameNavigated",
-                                    json!({ "frame": { "id": target_id, "url": final_url, "mimeType": "text/html" } }),
+                                    json!({
+                                        "frame": {
+                                            "id": target_id,
+                                            "loaderId": loader_id,
+                                            "url": final_url,
+                                            "securityOrigin": final_url,
+                                            "mimeType": "text/html"
+                                        }
+                                    }),
+                                    session_id.as_deref(),
+                                ));
+                                if self.runtime_events_enabled {
+                                    let ctx_id = self.next_context_id;
+                                    self.next_context_id += 1;
+                                    out.push(wrap_event(
+                                        "Runtime.executionContextsCleared",
+                                        json!({}),
+                                        session_id.as_deref(),
+                                    ));
+                                    out.push(wrap_event(
+                                        "Runtime.executionContextCreated",
+                                        json!({
+                                            "context": {
+                                                "id": ctx_id,
+                                                "origin": final_url,
+                                                "name": "",
+                                                "uniqueId": format!("ctx-{ctx_id}"),
+                                                "auxData": {
+                                                    "isDefault": true,
+                                                    "type": "default",
+                                                    "frameId": target_id
+                                                }
+                                            }
+                                        }),
+                                        session_id.as_deref(),
+                                    ));
+                                }
+                                out.push(wrap_event(
+                                    "Page.lifecycleEvent",
+                                    json!({ "frameId": target_id, "loaderId": loader_id, "name": "commit", "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
                                 out.push(wrap_event(
@@ -260,14 +434,90 @@ impl CdpDispatcher {
                                     session_id.as_deref(),
                                 ));
                                 out.push(wrap_event(
+                                    "Page.lifecycleEvent",
+                                    json!({ "frameId": target_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                                out.push(wrap_event(
                                     "Page.loadEventFired",
                                     json!({ "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
+                                out.push(wrap_event(
+                                    "Page.lifecycleEvent",
+                                    json!({ "frameId": target_id, "loaderId": loader_id, "name": "load", "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                                out.push(wrap_event(
+                                    "Page.lifecycleEvent",
+                                    json!({ "frameId": target_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                                out.push(wrap_event(
+                                    "Page.frameStoppedLoading",
+                                    json!({ "frameId": target_id }),
+                                    session_id.as_deref(),
+                                ));
+                                Ok(json!({ "frameId": target_id, "loaderId": loader_id }))
+                            } else {
+                                Ok(json!({ "frameId": target_id, "loaderId": "loader-1" }))
                             }
-                            Ok(json!({ "frameId": target_id, "loaderId": "loader-1" }))
                         }
                         Err(e) => Ok(json!({ "frameId": target_id, "errorText": e.code() })),
+                    }
+                } else {
+                    Err((-32000, "Target not found".into()))
+                }
+            }
+            "Runtime.callFunctionOn" => {
+                let func_decl = params
+                    .get("functionDeclaration")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("function() { return null; }");
+                let arg_list: Vec<String> = params
+                    .get("arguments")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                if let Some(val) = a.get("value") {
+                                    serde_json::to_string(val).unwrap_or_else(|_| "undefined".into())
+                                } else if let Some(unser) = a.get("unserializableValue").and_then(|v| v.as_str()) {
+                                    unser.to_string()
+                                } else {
+                                    "undefined".to_string()
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let expr = format!("({func_decl}).call(globalThis, {})", arg_list.join(", "));
+                if let Some(page) = self.targets.get_mut(&target_id) {
+                    match page.evaluate_json(&expr).await {
+                        Ok(val) => {
+                            let js_type = match &val {
+                                Value::Null => "object",
+                                Value::Bool(_) => "boolean",
+                                Value::Number(_) => "number",
+                                Value::String(_) => "string",
+                                _ => "object",
+                            };
+                            Ok(json!({
+                                "result": {
+                                    "type": js_type,
+                                    "value": val
+                                }
+                            }))
+                        }
+                        Err(err) => Ok(json!({
+                            "result": { "type": "object", "subtype": "error", "description": err },
+                            "exceptionDetails": {
+                                "exceptionId": 1,
+                                "text": err,
+                                "lineNumber": 0,
+                                "columnNumber": 0
+                            }
+                        })),
                     }
                 } else {
                     Err((-32000, "Target not found".into()))
