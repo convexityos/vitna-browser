@@ -144,12 +144,19 @@ jobs:
               srv.shutdown()
           PY
       - name: Verify live Playwright chromium.connectOverCDP integration
+        timeout-minutes: 2
         run: |
           npm --prefix /tmp/pw-cdp-test install --no-save playwright-core
           NODE_PATH=/tmp/pw-cdp-test/node_modules node - <<'JS'
           const http = require('node:http');
           const { spawn } = require('node:child_process');
           const { chromium } = require('playwright-core');
+
+          const watchdog = setTimeout(() => {
+            console.error('PLAYWRIGHT_CDP_WATCHDOG_TIMEOUT_20S');
+            process.exit(1);
+          }, 20000);
+          watchdog.unref();
 
           const SPA_HTML = `<!doctype html><html><head><title>Before</title></head><body>
           <main id="app">Loading</main>
@@ -166,11 +173,12 @@ jobs:
           async function main() {
             const fixture = http.createServer((req, res) => {
               if (req.url === '/api/item') {
-                res.writeHead(200, { 'content-type': 'application/json' });
-                res.end(JSON.stringify({ name: 'Lumen Field Kit', price: '$49' }));
+                const body = JSON.stringify({ name: 'Lumen Field Kit', price: '$49' });
+                res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), connection: 'close' });
+                res.end(body);
                 return;
               }
-              res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+              res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(SPA_HTML), connection: 'close' });
               res.end(SPA_HTML);
             });
             await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve));
@@ -191,18 +199,24 @@ jobs:
                 await new Promise((r) => setTimeout(r, 50));
               }
 
-              const browser = await chromium.connectOverCDP('http://127.0.0.1:19223');
+              console.log('[cdp] connecting via chromium.connectOverCDP');
+              const browser = await chromium.connectOverCDP('http://127.0.0.1:19223', { timeout: 10000 });
               try {
                 const contexts = browser.contexts();
+                console.log('[cdp] connected contexts=', contexts.length);
                 if (!contexts.length) throw new Error('expected at least one CDP browser context');
                 const page = contexts[0].pages()[0] || (await contexts[0].newPage());
-                await page.goto(`http://127.0.0.1:${fport}/spa`, { waitUntil: 'domcontentloaded' });
+                console.log('[cdp] calling page.goto');
+                await page.goto(`http://127.0.0.1:${fport}/spa`, { waitUntil: 'domcontentloaded', timeout: 10000 });
+                console.log('[cdp] goto complete; reading title');
                 const title = await page.title();
+                console.log('[cdp] title=', title);
                 const extracted = await page.evaluate(() => ({
                   name: document.querySelector('#name')?.textContent || '',
                   price: document.querySelector('#price')?.textContent || '',
                 }));
-                const png = await page.screenshot({ type: 'png' });
+                console.log('[cdp] extracted=', JSON.stringify(extracted));
+                const png = await page.screenshot({ type: 'png', timeout: 10000 });
                 if (title !== 'Lumen Field Kit') {
                   throw new Error(`unexpected Playwright CDP title: ${title}`);
                 }
@@ -218,11 +232,12 @@ jobs:
               }
             } finally {
               proc.kill('SIGTERM');
+              fixture.closeAllConnections?.();
               fixture.close();
             }
           }
 
-          main().catch((err) => {
+          main().then(() => process.exit(0)).catch((err) => {
             console.error(err);
             process.exit(1);
           });

@@ -62,6 +62,7 @@ impl CdpDispatcher {
         }
 
         let mut out: Vec<Value> = Vec::new();
+        let mut post_events: Vec<Value> = Vec::new();
         let target_id = self.resolve_target(session_id.as_deref());
 
         let result: Result<Value, (i64, String)> = match method {
@@ -386,13 +387,53 @@ impl CdpDispatcher {
                         Ok((status, final_url)) => {
                             let req_id = format!("req-{}", self.next_id);
                             self.next_id += 1;
-                            // Emit Network.responseReceived so clients like vitna-code observe real HTTP status
-                            out.push(wrap_event(
+                            let loader_id = format!("loader-{}", self.next_id);
+                            self.next_id += 1;
+                            let origin = url::Url::parse(&final_url)
+                                .map(|u| u.origin().ascii_serialization())
+                                .unwrap_or_else(|_| final_url.clone());
+
+                            if self.page_events_enabled {
+                                post_events.push(wrap_event(
+                                    "Page.frameStartedLoading",
+                                    json!({ "frameId": target_id }),
+                                    session_id.as_deref(),
+                                ));
+                                post_events.push(wrap_event(
+                                    "Page.lifecycleEvent",
+                                    json!({ "frameId": target_id, "loaderId": loader_id, "name": "init", "timestamp": 0.0 }),
+                                    session_id.as_deref(),
+                                ));
+                            }
+                            post_events.push(wrap_event(
+                                "Network.requestWillBeSent",
+                                json!({
+                                    "requestId": req_id,
+                                    "loaderId": loader_id,
+                                    "documentURL": final_url,
+                                    "request": {
+                                        "url": final_url,
+                                        "method": "GET",
+                                        "headers": {},
+                                        "initialPriority": "VeryHigh",
+                                        "referrerPolicy": "strict-origin-when-cross-origin"
+                                    },
+                                    "timestamp": 0.0,
+                                    "wallTime": 0.0,
+                                    "initiator": { "type": "other" },
+                                    "type": "Document",
+                                    "frameId": target_id
+                                }),
+                                session_id.as_deref(),
+                            ));
+                            post_events.push(wrap_event(
                                 "Network.responseReceived",
                                 json!({
                                     "requestId": req_id,
-                                    "loaderId": "loader-1",
+                                    "loaderId": loader_id,
+                                    "timestamp": 0.0,
                                     "type": "Document",
+                                    "frameId": target_id,
                                     "response": {
                                         "url": final_url,
                                         "status": status,
@@ -403,23 +444,29 @@ impl CdpDispatcher {
                                 }),
                                 session_id.as_deref(),
                             ));
+                            post_events.push(wrap_event(
+                                "Network.loadingFinished",
+                                json!({
+                                    "requestId": req_id,
+                                    "timestamp": 0.0,
+                                    "encodedDataLength": 512
+                                }),
+                                session_id.as_deref(),
+                            ));
                             if self.page_events_enabled {
-                                let loader_id = format!("loader-{}", self.next_id);
-                                self.next_id += 1;
-                                out.push(wrap_event(
-                                    "Page.frameStartedLoading",
-                                    json!({ "frameId": target_id }),
-                                    session_id.as_deref(),
-                                ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.frameNavigated",
                                     json!({
                                         "frame": {
                                             "id": target_id,
                                             "loaderId": loader_id,
                                             "url": final_url,
-                                            "securityOrigin": final_url,
-                                            "mimeType": "text/html"
+                                            "domainAndRegistry": "",
+                                            "securityOrigin": origin,
+                                            "mimeType": "text/html",
+                                            "secureContextType": "Secure",
+                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": []
                                         }
                                     }),
                                     session_id.as_deref(),
@@ -427,17 +474,17 @@ impl CdpDispatcher {
                                 if self.runtime_events_enabled {
                                     let ctx_id = self.next_context_id;
                                     self.next_context_id += 1;
-                                    out.push(wrap_event(
+                                    post_events.push(wrap_event(
                                         "Runtime.executionContextsCleared",
                                         json!({}),
                                         session_id.as_deref(),
                                     ));
-                                    out.push(wrap_event(
+                                    post_events.push(wrap_event(
                                         "Runtime.executionContextCreated",
                                         json!({
                                             "context": {
                                                 "id": ctx_id,
-                                                "origin": final_url,
+                                                "origin": origin,
                                                 "name": "",
                                                 "uniqueId": format!("ctx-{ctx_id}"),
                                                 "auxData": {
@@ -450,45 +497,43 @@ impl CdpDispatcher {
                                         session_id.as_deref(),
                                     ));
                                 }
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.lifecycleEvent",
                                     json!({ "frameId": target_id, "loaderId": loader_id, "name": "commit", "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.domContentEventFired",
                                     json!({ "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.lifecycleEvent",
                                     json!({ "frameId": target_id, "loaderId": loader_id, "name": "DOMContentLoaded", "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.loadEventFired",
                                     json!({ "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.lifecycleEvent",
                                     json!({ "frameId": target_id, "loaderId": loader_id, "name": "load", "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.lifecycleEvent",
                                     json!({ "frameId": target_id, "loaderId": loader_id, "name": "networkIdle", "timestamp": 0.0 }),
                                     session_id.as_deref(),
                                 ));
-                                out.push(wrap_event(
+                                post_events.push(wrap_event(
                                     "Page.frameStoppedLoading",
                                     json!({ "frameId": target_id }),
                                     session_id.as_deref(),
                                 ));
-                                Ok(json!({ "frameId": target_id, "loaderId": loader_id }))
-                            } else {
-                                Ok(json!({ "frameId": target_id, "loaderId": "loader-1" }))
                             }
+                            Ok(json!({ "frameId": target_id, "loaderId": loader_id }))
                         }
                         Err(e) => Ok(json!({ "frameId": target_id, "errorText": e.code() })),
                     }
@@ -664,6 +709,15 @@ impl CdpDispatcher {
                 resp["sessionId"] = Value::String(sid);
             }
             out.push(resp);
+        }
+        out.extend(post_events);
+
+        if std::env::var_os("VITNA_CDP_TRACE").is_some() {
+            for ev in &out {
+                let s = ev.to_string();
+                let preview: String = s.chars().take(160).collect();
+                eprintln!("vitna-browser cdp -> {preview}");
+            }
         }
 
         out
