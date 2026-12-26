@@ -792,21 +792,67 @@ const WEB_API_PRELUDE: &str = r#"
       const r = this.getBoundingClientRect();
       return r.width > 0 ? [r] : [];
     }
+    getAnimations() { return []; }
     addEventListener(type, fn) { addListener("el:" + this.__id, type, fn); }
     removeEventListener(type, fn) { removeListener("el:" + this.__id, type, fn); }
     dispatchEvent(ev) { fireListeners("el:" + this.__id + ":" + (ev && ev.type || ""), ev); return true; }
     click() { this.dispatchEvent({ type: "click", target: this }); }
   }
 
+  function VBNode() {}
+  VBNode.ELEMENT_NODE = 1;
+  VBNode.TEXT_NODE = 3;
+  VBNode.COMMENT_NODE = 8;
+  VBNode.DOCUMENT_NODE = 9;
+  VBNode.DOCUMENT_FRAGMENT_NODE = 11;
+  Object.setPrototypeOf(VBElement.prototype, VBNode.prototype);
+
+  g.Node = VBNode;
   g.Element = VBElement;
   g.HTMLElement = VBElement;
-  g.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9 };
+  g.SVGElement = function SVGElement() {};
+  g.ShadowRoot = function ShadowRoot() {};
+  g.Document = function Document() {};
+  g.Window = function Window() {};
+  g.HTMLIFrameElement = function HTMLIFrameElement() {};
+  g.HTMLInputElement = function HTMLInputElement() {};
+  g.HTMLTextAreaElement = function HTMLTextAreaElement() {};
+  g.HTMLSelectElement = function HTMLSelectElement() {};
+  g.HTMLOptionElement = function HTMLOptionElement() {};
+  g.HTMLButtonElement = function HTMLButtonElement() {};
+  g.HTMLAnchorElement = function HTMLAnchorElement() {};
+  g.HTMLLabelElement = function HTMLLabelElement() {};
+  g.DOMRect = function DOMRect(x = 0, y = 0, w = 0, h = 0) {
+    this.x = x; this.y = y; this.width = w; this.height = h;
+    this.top = y; this.left = x; this.right = x + w; this.bottom = y + h;
+  };
+  g.MutationObserver = class MutationObserver {
+    constructor(cb) { this._cb = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  };
+  g.ResizeObserver = class ResizeObserver {
+    constructor(cb) { this._cb = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  g.IntersectionObserver = class IntersectionObserver {
+    constructor(cb) { this._cb = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  };
   g.Event = function Event(type, opts) { this.type = String(type); this.bubbles = Boolean(opts && opts.bubbles); };
   g.CustomEvent = function CustomEvent(type, opts) { this.type = String(type); this.detail = opts ? opts.detail : null; };
 
-  g.document = {
+  const docObj = {
     nodeType: 9,
     readyState: "interactive",
+    visibilityState: "visible",
+    hidden: false,
     get title() { return info().title; },
     set title(v) { __vb_set_title(String(v)); },
     get URL() { return info().url; },
@@ -829,8 +875,12 @@ const WEB_API_PRELUDE: &str = r#"
     addEventListener(type, fn) { addListener("doc", type, fn); },
     removeEventListener(type, fn) { removeListener("doc", type, fn); },
     dispatchEvent(ev) { fireListeners("doc:" + (ev && ev.type || ""), ev); return true; },
-    fonts: { ready: Promise.resolve() },
+    getAnimations() { return []; },
+    fonts: { ready: Promise.resolve(), status: "loaded" },
   };
+  Object.setPrototypeOf(g.Document.prototype, VBNode.prototype);
+  Object.setPrototypeOf(docObj, g.Document.prototype);
+  g.document = docObj;
 
   g.location = {
     get href() { return info().url; },
@@ -888,9 +938,16 @@ const WEB_API_PRELUDE: &str = r#"
   };
   g.setInterval = g.setTimeout;
   g.clearInterval = g.clearTimeout;
-  g.requestAnimationFrame = (fn) => g.setTimeout(() => fn(nowMs + 16), 16);
+  g.requestAnimationFrame = (fn) => {
+    const id = nextTimerId++;
+    if (typeof fn === "function") Promise.resolve().then(() => fn(nowMs + 16));
+    return id;
+  };
   g.cancelAnimationFrame = g.clearTimeout;
   g.queueMicrotask = (fn) => Promise.resolve().then(fn);
+  g.devicePixelRatio = 1;
+  g.performance = { now: () => nowMs };
+  g.matchMedia = (q) => ({ matches: false, media: String(q || ""), addEventListener() {}, removeEventListener() {} });
 
   g.scrollBy = (xOrOpts, y) => {
     if (typeof xOrOpts === "object" && xOrOpts) {

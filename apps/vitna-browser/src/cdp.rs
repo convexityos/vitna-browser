@@ -583,6 +583,10 @@ impl CdpDispatcher {
                     .get("returnByValue")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let await_promise = params
+                    .get("awaitPromise")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let this_expr = match params.get("objectId").and_then(|v| v.as_str()) {
                     Some(oid) => format!(
                         "(globalThis.__vb_handles && globalThis.__vb_handles[{}])",
@@ -614,26 +618,13 @@ impl CdpDispatcher {
                     .unwrap_or_default();
                 let obj_id = format!("vb-obj-{}", self.next_object_id);
                 self.next_object_id += 1;
-                let wrapped = format!(
-                    "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);var __r=({func_decl}).call({this_expr}{comma}{args});if(__r===undefined)return{{type:\"undefined\"}};if(__r===null)return{{type:\"object\",subtype:\"null\",value:null}};var __t=typeof __r;if(__t===\"boolean\"||__t===\"number\"||__t===\"string\")return{{type:__t,value:__r}};if({rbv})return{{type:__t,value:__r}};globalThis.__vb_handles[{oid}]=__r;return{{type:__t,objectId:{oid},className:(__r&&__r.constructor&&__r.constructor.name)||\"Object\",description:String(__r)}};}})()",
+                let call_expr = format!(
+                    "({func_decl}).call({this_expr}{comma}{args})",
                     comma = if arg_list.is_empty() { "" } else { "," },
                     args = arg_list.join(","),
-                    rbv = if return_by_value { "true" } else { "false" },
-                    oid = serde_json::to_string(&obj_id).unwrap_or_else(|_| "\"vb-obj\"".into()),
                 );
                 if let Some(page) = self.targets.get_mut(&target_id) {
-                    match page.evaluate_json(&wrapped).await {
-                        Ok(remote_obj) => Ok(json!({ "result": remote_obj })),
-                        Err(err) => Ok(json!({
-                            "result": { "type": "object", "subtype": "error", "description": err },
-                            "exceptionDetails": {
-                                "exceptionId": 1,
-                                "text": err,
-                                "lineNumber": 0,
-                                "columnNumber": 0
-                            }
-                        })),
-                    }
+                    eval_cdp_expr(page, &call_expr, false, return_by_value, await_promise, &obj_id).await
                 } else {
                     Err((-32000, "Target not found".into()))
                 }
@@ -644,27 +635,14 @@ impl CdpDispatcher {
                     .get("returnByValue")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let await_promise = params
+                    .get("awaitPromise")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let obj_id = format!("vb-obj-{}", self.next_object_id);
                 self.next_object_id += 1;
-                let expr_json = serde_json::to_string(expr).unwrap_or_else(|_| "\"\"".into());
-                let wrapped = format!(
-                    "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);var __r=(0,eval)({expr_json});if(__r===undefined)return{{type:\"undefined\"}};if(__r===null)return{{type:\"object\",subtype:\"null\",value:null}};var __t=typeof __r;if(__t===\"boolean\"||__t===\"number\"||__t===\"string\")return{{type:__t,value:__r}};if({rbv})return{{type:__t,value:__r}};globalThis.__vb_handles[{oid}]=__r;return{{type:__t,objectId:{oid},className:(__r&&__r.constructor&&__r.constructor.name)||\"Object\",description:String(__r)}};}})()",
-                    rbv = if return_by_value { "true" } else { "false" },
-                    oid = serde_json::to_string(&obj_id).unwrap_or_else(|_| "\"vb-obj\"".into()),
-                );
                 if let Some(page) = self.targets.get_mut(&target_id) {
-                    match page.evaluate_json(&wrapped).await {
-                        Ok(remote_obj) => Ok(json!({ "result": remote_obj })),
-                        Err(err) => Ok(json!({
-                            "result": { "type": "object", "subtype": "error", "description": err },
-                            "exceptionDetails": {
-                                "exceptionId": 1,
-                                "text": err,
-                                "lineNumber": 0,
-                                "columnNumber": 0
-                            }
-                        })),
-                    }
+                    eval_cdp_expr(page, expr, true, return_by_value, await_promise, &obj_id).await
                 } else {
                     Err((-32000, "Target not found".into()))
                 }
@@ -762,6 +740,87 @@ impl CdpDispatcher {
         }
 
         out
+    }
+}
+
+async fn eval_cdp_expr(
+    page: &mut PageSession,
+    expr: &str,
+    use_indirect_eval: bool,
+    return_by_value: bool,
+    await_promise: bool,
+    obj_id: &str,
+) -> Result<Value, (i64, String)> {
+    let rbv = if return_by_value { "true" } else { "false" };
+    let awp = if await_promise { "true" } else { "false" };
+    let oid = serde_json::to_string(obj_id).unwrap_or_else(|_| "\"vb-obj\"".into());
+    let eval_code = if use_indirect_eval {
+        let expr_json = serde_json::to_string(expr).unwrap_or_else(|_| "\"\"".into());
+        format!("(0,eval)({expr_json})")
+    } else {
+        expr.to_string()
+    };
+
+    let format_fn = format!(
+        "function __vb_fmt(v){{if(v===undefined)return{{type:\"undefined\"}};if(v===null)return{{type:\"object\",subtype:\"null\",value:null}};var t=typeof v;if(t===\"boolean\"||t===\"number\"||t===\"string\")return{{type:t,value:v}};if({rbv})return{{type:t,value:v}};globalThis.__vb_handles[{oid}]=v;return{{type:t,objectId:{oid},className:(v&&v.constructor&&v.constructor.name)||\"Object\",description:String(v)}};}}"
+    );
+
+    let wrapped = format!(
+        "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);{format_fn}var __r={eval_code};if({awp}&&__r&&typeof __r.then===\"function\"){{globalThis.__vb_async={{done:false,val:undefined,err:null}};__r.then(function(v){{globalThis.__vb_async.done=true;globalThis.__vb_async.val=v;}},function(e){{globalThis.__vb_async.done=true;globalThis.__vb_async.err=String((e&&e.message)||e);}});return{{__vb_pending:true}};}}return __vb_fmt(__r);}})()"
+    );
+
+    match page.evaluate_json(&wrapped).await {
+        Ok(val) => {
+            if val.get("__vb_pending").and_then(|v| v.as_bool()) == Some(true) {
+                let poll_script = format!(
+                    "(function(){{globalThis.__vb_handles=globalThis.__vb_handles||Object.create(null);{format_fn}var s=globalThis.__vb_async;if(!s||!s.done)return{{__vb_pending:true}};if(s.err!==null)return{{__vb_err:s.err}};return __vb_fmt(s.val);}})()"
+                );
+                for _ in 0..4 {
+                    match page.evaluate_json(&poll_script).await {
+                        Ok(settled) => {
+                            if settled.get("__vb_pending").and_then(|v| v.as_bool()) == Some(true) {
+                                continue;
+                            }
+                            if let Some(err) = settled.get("__vb_err").and_then(|v| v.as_str()) {
+                                return Ok(json!({
+                                    "result": { "type": "object", "subtype": "error", "description": err },
+                                    "exceptionDetails": {
+                                        "exceptionId": 1,
+                                        "text": err,
+                                        "lineNumber": 0,
+                                        "columnNumber": 0
+                                    }
+                                }));
+                            }
+                            return Ok(json!({ "result": settled }));
+                        }
+                        Err(err) => {
+                            return Ok(json!({
+                                "result": { "type": "object", "subtype": "error", "description": err },
+                                "exceptionDetails": {
+                                    "exceptionId": 1,
+                                    "text": err,
+                                    "lineNumber": 0,
+                                    "columnNumber": 0
+                                }
+                            }));
+                        }
+                    }
+                }
+                Ok(json!({ "result": { "type": "undefined" } }))
+            } else {
+                Ok(json!({ "result": val }))
+            }
+        }
+        Err(err) => Ok(json!({
+            "result": { "type": "object", "subtype": "error", "description": err },
+            "exceptionDetails": {
+                "exceptionId": 1,
+                "text": err,
+                "lineNumber": 0,
+                "columnNumber": 0
+            }
+        })),
     }
 }
 
