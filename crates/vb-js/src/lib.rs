@@ -980,7 +980,7 @@ mod tests {
         });
         let mut rt = JsRuntime::new(doc, 1280, 800, Some(fetcher), JsLimits::default()).unwrap();
         rt.eval_script(
-            r#"
+            r##"
             setTimeout(() => {
               fetch("/api/item").then(r => r.json()).then(data => {
                 document.title = data.name;
@@ -989,7 +989,7 @@ mod tests {
                 main.setAttribute("data-ready", "true");
               });
             }, 50);
-            "#,
+            "##,
         )
         .unwrap();
         rt.drain_event_loop(500).unwrap();
