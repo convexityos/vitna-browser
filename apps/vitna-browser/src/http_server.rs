@@ -114,7 +114,12 @@ async fn read_json_body(req: Request<Incoming>) -> Result<Value, StatusCode> {
 }
 
 async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Response<Full<Bytes>> {
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path();
+    let path = if raw_path.len() > 1 {
+        raw_path.trim_end_matches('/').to_string()
+    } else {
+        raw_path.to_string()
+    };
     let method = req.method().clone();
 
     // RFC 6455 WebSocket upgrade for CDP (/devtools/browser or /devtools/page/*)

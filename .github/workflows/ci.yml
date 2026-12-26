@@ -179,7 +179,7 @@ jobs:
             const proc = spawn(
               './target/release/vitna-browser',
               ['serve', '--bind', '127.0.0.1:19223', '--cdp', '--allow-loopback'],
-              { stdio: ['ignore', 'pipe', 'pipe'] },
+              { stdio: ['ignore', 'pipe', 'inherit'] },
             );
 
             try {

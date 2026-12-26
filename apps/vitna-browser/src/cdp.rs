@@ -331,11 +331,31 @@ impl CdpDispatcher {
             | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride"
             | "Emulation.setFocusEmulationEnabled" | "Emulation.setEmulatedMedia"
             | "Emulation.setScriptExecutionDisabled" | "Emulation.setTouchEmulationEnabled"
-            | "Emulation.setDefaultBackgroundColorOverride" | "Security.setIgnoreCertificateErrors"
+            | "Emulation.setDefaultBackgroundColorOverride" | "Emulation.setScrollbarsHidden"
+            | "Emulation.setIdleOverride" | "Emulation.clearIdleOverride" | "Security.setIgnoreCertificateErrors"
             | "Fetch.enable" | "Fetch.disable" | "Audits.enable" | "Inspector.enable"
-            | "Overlay.enable" | "Debugger.enable" | "Runtime.addBinding" | "Runtime.removeBinding"
+            | "Overlay.enable" | "Overlay.setInspectMode" | "Debugger.enable"
+            | "Runtime.addBinding" | "Runtime.removeBinding" | "Target.exposeDevToolsProtocol"
             | "Runtime.runIfWaitingForDebugger" | "Runtime.releaseObject" | "Runtime.discardConsoleEntries"
-            | "DOM.describeNode" | "Page.setWebLifecycleState" => Ok(json!({})),
+            | "DOM.describeNode" | "Page.setWebLifecycleState" | "Page.setRPHRegistrationMode"
+            | "Page.resetNavigationHistory" => Ok(json!({})),
+            "Page.getNavigationHistory" => {
+                let (url, title) = self
+                    .targets
+                    .get(&target_id)
+                    .map(|p| (p.url().to_string(), p.title().to_string()))
+                    .unwrap_or_else(|| ("about:blank".into(), String::new()));
+                Ok(json!({
+                    "currentIndex": 0,
+                    "entries": [{
+                        "id": 1,
+                        "url": url,
+                        "userTypedURL": url,
+                        "title": title,
+                        "transitionType": "typed"
+                    }]
+                }))
+            }
             "Page.getFrameTree" => {
                 let page = self.targets.get(&target_id);
                 let url = page.map(|p| p.url()).unwrap_or("about:blank");
@@ -622,7 +642,10 @@ impl CdpDispatcher {
             "Network.clearBrowserCookies" | "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.insertText" => {
                 Ok(json!({}))
             }
-            _ => Err((-32601, format!("Method '{method}' not implemented"))),
+            _ => {
+                eprintln!("vitna-browser cdp: unimplemented method {method}");
+                Err((-32601, format!("Method '{method}' not implemented")))
+            }
         };
 
         if let Some(cmd_id) = id {
